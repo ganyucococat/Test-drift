@@ -511,22 +511,12 @@ set_tests_properties(WindowBackdrop PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offs
 qt_add_executable(tst_workspacestore tst_workspacestore.cpp ../src/app/editor/WorkspaceStore.cpp)
 target_include_directories(tst_workspacestore PRIVATE ../src)
 target_link_libraries(tst_workspacestore PRIVATE Qt6::Test Qt6::Core driftcore)
+string(JOIN "|" _drift_workspace_files ${DRIFT_WORKSPACE_PRESET_FILES})
+target_compile_definitions(tst_workspacestore PRIVATE DRIFT_TEST_WORKSPACE_FILES="${_drift_workspace_files}")
 qt_add_resources(tst_workspacestore "workspace_presets"
     PREFIX "/workspaces"
     BASE ../resources/workspaces
-    FILES
-        ../resources/workspaces/edit.json
-        ../resources/workspaces/edit-portrait.json
-        ../resources/workspaces/source-lab.json
-        ../resources/workspaces/audio.json
-        ../resources/workspaces/record.json
-        ../resources/workspaces/subtitles.json
-        ../resources/workspaces/ai.json
-        ../resources/workspaces/color.json
-        ../resources/workspaces/keyframes.json
-        ../resources/workspaces/masking-tracking.json
-        ../resources/workspaces/3d.json
-        ../resources/workspaces/procedural.json
+    FILES ${DRIFT_WORKSPACE_PRESET_FILES}
 )
 add_test(NAME WorkspaceStore COMMAND tst_workspacestore)
 
