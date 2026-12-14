@@ -5216,7 +5216,7 @@ void McpTest::waitIdleWaitsForBackgroundWork()
     QCOMPARE(batched.value(QStringLiteral("failed")).toObject().value(QStringLiteral("error")).toString(), QStringLiteral("bad_args"));
 
     // Access being turned off ends the wait at once (the transport waits for this call).
-    QTimer::singleShot(100, state.mcp(), [&] { emit state.mcp()->transportStopping(); });
+    QTimer::singleShot(0, state.mcp(), [&] { emit state.mcp()->transportStopping(); });
     reply = waitIdle({{QStringLiteral("timeout"), 30}});
     QCOMPARE(reply.value(QStringLiteral("idle")).toBool(), false);
     QVERIFY(reply.value(QStringLiteral("waited")).toDouble() < 5.0);
@@ -5285,7 +5285,7 @@ void McpTest::transportStopAndRotateDuringAWait()
     // Once the call is under way: from inside its wait, the stop has to be deferred.
     QMetaObject::Connection started = connect(state.mcp(), &McpController::toolCallStarted, state.mcp(), [&] {
         QObject::disconnect(started);
-        QTimer::singleShot(100, state.mcp(), [&] { state.mcp()->setEnabled(false); });
+        QTimer::singleShot(0, state.mcp(), [&] { state.mcp()->setEnabled(false); });
     });
     first->start();
     // Joined however the test ends: the thread writes to locals.
@@ -5311,7 +5311,7 @@ void McpTest::transportStopAndRotateDuringAWait()
                              request("Bearer " + oldToken.toUtf8(), waitCall, true), &replies, &finished);
     started = connect(state.mcp(), &McpController::toolCallStarted, state.mcp(), [&] {
         QObject::disconnect(started);
-        QTimer::singleShot(100, state.mcp(), [&] { state.mcp()->rotateToken(); });
+        QTimer::singleShot(0, state.mcp(), [&] { state.mcp()->rotateToken(); });
     });
     second->start();
     const auto joinSecond = qScopeGuard([&] {
@@ -15124,7 +15124,7 @@ void McpTest::proxySuggestionFollowsThePreference()
     const QString preparedId = imported.value(QStringLiteral("assets")).toArray().first().toObject()
                                    .value(QStringLiteral("id")).toString();
     QTRY_COMPARE(library.proxyState(preparedId), QStringLiteral("ready"));
-    QTest::qWait(200);
+    QTRY_VERIFY_WITH_TIMEOUT(library.pendingProbeCount() == 0 && library.pendingProxyCount() == 0, 15000);
     QCOMPARE(library.proxyState(preparedId), QStringLiteral("ready"));
     QCOMPARE(QFileInfo(existingProxy).lastModified(), proxyTime);
     QFile::remove(existingProxy);
