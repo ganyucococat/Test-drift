@@ -205,6 +205,23 @@ target_include_directories(drifttesttheme PUBLIC ../src)
 target_include_directories(drifttesttheme SYSTEM PUBLIC ${CMAKE_SOURCE_DIR}/third_party/glaze/include)
 target_link_libraries(drifttesttheme PUBLIC Qt6::Qml Qt6::Quick)
 
+# The theme-only tests (no driftcore/driftengine) share one compile of these two instead of one each.
+add_library(drifttestzip STATIC
+    ../src/core/base/ZipArchive.cpp
+    ../src/engine/platform/AndroidUri.cpp
+)
+target_include_directories(drifttestzip PUBLIC ../src)
+target_link_libraries(drifttestzip PUBLIC Qt6::Core ZLIB::ZLIB)
+
+# The node graph models and controller, compiled once for the graph mapping tests.
+add_library(drifttestnodegraph STATIC
+    ../src/ui/nodes/NodeListModel.cpp
+    ../src/ui/nodes/EdgeListModel.cpp
+    ../src/ui/nodes/NodeGraphController.cpp
+)
+target_include_directories(drifttestnodegraph PUBLIC ../src)
+target_link_libraries(drifttestnodegraph PUBLIC Qt6::Core Qt6::Gui Qt6::Qml)
+
 add_library(drifttestapp STATIC
     ../src/app/online/addons/AddonManager.cpp
     ../src/app/mcp/protocol/McpProtocol.cpp
@@ -452,15 +469,12 @@ drift_copy_effects(tst_mcp_golden)
 drift_copy_audio_effects(tst_mcp_golden)
 drift_copy_transitions(tst_mcp_golden)
 
-qt_add_executable(tst_thememanager
-    tst_thememanager.cpp
-    ../src/core/base/ZipArchive.cpp
-    ../src/engine/platform/AndroidUri.cpp)
+qt_add_executable(tst_thememanager tst_thememanager.cpp)
 target_include_directories(tst_thememanager PRIVATE ../src)
 target_compile_definitions(tst_thememanager PRIVATE
     "DRIFT_MAIN_CPP=\"${CMAKE_SOURCE_DIR}/src/app/main.cpp\""
 )
-target_link_libraries(tst_thememanager PRIVATE Qt6::Test Qt6::Qml Qt6::Quick ZLIB::ZLIB drifttesttheme)
+target_link_libraries(tst_thememanager PRIVATE Qt6::Test Qt6::Qml Qt6::Quick drifttestzip drifttesttheme)
 qt_add_resources(tst_thememanager "drift_themes"
     PREFIX "/themes"
     BASE "${CMAKE_SOURCE_DIR}/resources/themes"
@@ -497,8 +511,6 @@ endforeach()
 qt_add_executable(tst_windowbackdrop
     tst_windowbackdrop.cpp
     ../src/ui/theme/backdrop/WindowBackdrop.cpp
-    ../src/core/base/ZipArchive.cpp
-    ../src/engine/platform/AndroidUri.cpp
     ${_drift_windowbackdrop_platform}
 )
 target_include_directories(tst_windowbackdrop PRIVATE ../src)
@@ -506,7 +518,7 @@ target_compile_definitions(tst_windowbackdrop PRIVATE
     "DRIFT_MAIN_CPP=\"${CMAKE_SOURCE_DIR}/src/app/main.cpp\""
     ${DRIFT_BACKDROP_PLATFORM_DEFS}
 )
-target_link_libraries(tst_windowbackdrop PRIVATE Qt6::Test Qt6::Qml Qt6::Quick ZLIB::ZLIB drifttesttheme ${DRIFT_BACKDROP_PLATFORM_LIBS})
+target_link_libraries(tst_windowbackdrop PRIVATE Qt6::Test Qt6::Qml Qt6::Quick drifttestzip drifttesttheme ${DRIFT_BACKDROP_PLATFORM_LIBS})
 qt_add_resources(tst_windowbackdrop "drift_themes"
     PREFIX "/themes"
     BASE "${CMAKE_SOURCE_DIR}/resources/themes"
@@ -610,12 +622,9 @@ target_compile_definitions(tst_forgedoc PRIVATE
     DRIFT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 drift_add_test(NAME ForgeDoc COMMAND tst_forgedoc)
 
-qt_add_executable(tst_nodegraphmodels tst_nodegraphmodels.cpp
-    ../src/ui/nodes/NodeListModel.cpp
-    ../src/ui/nodes/EdgeListModel.cpp
-    ../src/ui/nodes/NodeGraphController.cpp)
+qt_add_executable(tst_nodegraphmodels tst_nodegraphmodels.cpp)
 target_include_directories(tst_nodegraphmodels PRIVATE ../src)
-target_link_libraries(tst_nodegraphmodels PRIVATE Qt6::Test Qt6::Core Qt6::Qml)
+target_link_libraries(tst_nodegraphmodels PRIVATE Qt6::Test Qt6::Core Qt6::Qml drifttestnodegraph)
 drift_add_test(NAME NodeGraphModels COMMAND tst_nodegraphmodels)
 
 qt_add_executable(tst_forgecompiler tst_forgecompiler.cpp)
@@ -640,21 +649,15 @@ target_compile_definitions(tst_audioforge PRIVATE
 drift_add_test(NAME AudioForge COMMAND tst_audioforge)
 
 qt_add_executable(tst_forgegraphmapping tst_forgegraphmapping.cpp
-    ../src/app/forge/ForgeGraphMapping.cpp
-    ../src/ui/nodes/NodeListModel.cpp
-    ../src/ui/nodes/EdgeListModel.cpp
-    ../src/ui/nodes/NodeGraphController.cpp)
+    ../src/app/forge/ForgeGraphMapping.cpp)
 target_include_directories(tst_forgegraphmapping PRIVATE ../src)
-target_link_libraries(tst_forgegraphmapping PRIVATE Qt6::Test Qt6::Gui Qt6::Qml driftforge)
+target_link_libraries(tst_forgegraphmapping PRIVATE Qt6::Test Qt6::Gui Qt6::Qml drifttestnodegraph driftforge)
 drift_add_test(NAME ForgeGraphMapping COMMAND tst_forgegraphmapping)
 
 qt_add_executable(tst_audioforgemapping tst_audioforgemapping.cpp
-    ../src/app/forge/audio/RackGraphMapping.cpp
-    ../src/ui/nodes/NodeListModel.cpp
-    ../src/ui/nodes/EdgeListModel.cpp
-    ../src/ui/nodes/NodeGraphController.cpp)
+    ../src/app/forge/audio/RackGraphMapping.cpp)
 target_include_directories(tst_audioforgemapping PRIVATE ../src)
-target_link_libraries(tst_audioforgemapping PRIVATE Qt6::Test Qt6::Gui Qt6::Qml driftforge)
+target_link_libraries(tst_audioforgemapping PRIVATE Qt6::Test Qt6::Gui Qt6::Qml drifttestnodegraph driftforge)
 target_compile_definitions(tst_audioforgemapping PRIVATE
     DRIFT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
 drift_add_test(NAME AudioForgeMapping COMMAND tst_audioforgemapping)
