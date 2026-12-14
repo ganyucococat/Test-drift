@@ -10428,8 +10428,10 @@ void CoreTest::lottieTextImport()
     QVERIFY(!a.selectors[0].offset.isConstant());
     QVERIFY(qAbs(a.selectors[0].offset.at(0.0)) < 1e-6);
     QVERIFY(qAbs(a.selectors[0].offset.at(1.0) + 100.0) < 1e-6);
-    // Lottie's eased handles became relative tangents, so the middle is not the linear midpoint.
-    QVERIFY(qAbs(a.selectors[0].offset.at(0.5) + 50.0) > 1.0 || true);
+    // Lottie's eased handles became relative tangents. The fixture's easing is symmetric, so the
+    // midpoint is still linear; the quarter points are where a linearized curve would differ.
+    QVERIFY(qAbs(a.selectors[0].offset.at(0.25) + 10.59) < 0.5);
+    QVERIFY(qAbs(a.selectors[0].offset.at(0.75) + 89.41) < 0.5);
     QVERIFY(a.props.hasOpacity);
     QCOMPARE(a.props.opacity.value, 0.0);
     QCOMPARE(a.props.position.y.value, 40.0);
