@@ -104,5 +104,153 @@
       "suite": "WorkspaceStore",
       "case": "builtinPresetInventory"
     }
-  ]
+  ],
+  "files": {
+    "roots": [
+      "resources",
+      "effects",
+      "transitions",
+      "animations",
+      "audio-effects",
+      "presets",
+      "effect-templates",
+      "i18n",
+      "src/qml",
+      "android/res",
+      "android/AndroidManifest.xml",
+      "installer/msix",
+      "flatpak/share",
+      "flatpak/org.cutwire.Drift.metainfo.xml",
+      "flatpak/org.cutwire.Drift.xml"
+    ],
+    "rules": [
+      {
+        "pattern": "**/README.md",
+        "class": "docs"
+      },
+      {
+        "pattern": "**/*.md",
+        "class": "docs"
+      },
+      {
+        "pattern": "**/LICENSE*",
+        "class": "docs"
+      },
+      {
+        "pattern": "**/NOTICE",
+        "class": "docs"
+      },
+      {
+        "pattern": "effects/*/*.bin",
+        "class": "third-party"
+      },
+      {
+        "pattern": "resources/**/*.in",
+        "class": "build-inputs"
+      },
+      {
+        "pattern": "resources/macos/make-icns.sh",
+        "class": "build-inputs"
+      },
+      {
+        "pattern": "resources/macos/pad-icon.js",
+        "class": "build-inputs"
+      },
+      {
+        "pattern": "resources/macos/Drift.entitlements",
+        "class": "build-inputs"
+      },
+      {
+        "pattern": "resources/themes/theme.schema.json",
+        "validators": [
+          "json-schema"
+        ]
+      },
+      {
+        "pattern": "resources/themes/*.json",
+        "validators": [
+          "json"
+        ],
+        "schema": "resources/themes/theme.schema.json"
+      },
+      {
+        "pattern": "**/*.json",
+        "validators": [
+          "json"
+        ]
+      },
+      {
+        "pattern": "i18n/*.ts",
+        "validators": [
+          "ts"
+        ]
+      },
+      {
+        "pattern": "**/*.svg",
+        "validators": [
+          "xml"
+        ]
+      },
+      {
+        "pattern": "**/*.xml",
+        "validators": [
+          "xml"
+        ]
+      },
+      {
+        "pattern": "**/*.frag",
+        "loader": "EffectShaders"
+      },
+      {
+        "pattern": "src/qml/**/*.qml",
+        "loader": "qml"
+      },
+      {
+        "pattern": "src/qml/**/*.js",
+        "loader": "qml"
+      },
+      {
+        "pattern": "**/*.png",
+        "validators": [
+          "magic"
+        ]
+      },
+      {
+        "pattern": "**/*.webp",
+        "validators": [
+          "magic"
+        ]
+      },
+      {
+        "pattern": "**/*.ttf",
+        "validators": [
+          "magic"
+        ]
+      },
+      {
+        "pattern": "**/*.wav",
+        "validators": [
+          "magic"
+        ]
+      },
+      {
+        "pattern": "**/*.mp4",
+        "validators": [
+          "magic"
+        ]
+      },
+      {
+        "pattern": "**/*.ico",
+        "validators": [
+          "magic"
+        ]
+      },
+      {
+        "pattern": "**/*.icns",
+        "validators": [
+          "magic"
+        ]
+      }
+    ]
+  }
 }

@@ -3,6 +3,7 @@
 
   doctor  check the tools, the build directory and the profile's CTest registrations
   quick   build the selected suites' test executables, run them and write a report
+  schemas validate the shipped data files against the files registry, before any build
 
 Suites labelled `qtest` (tests/CMakeLists.txt) are run directly from the command, working
 directory and environment CTest reports (`ctest --show-only=json-v1`), with QtTest's
@@ -19,6 +20,12 @@ profile, which is release evidence.
 
 Reports go to <build>/verification/<run-id>/: summary.json, junit.xml (ctest's, for the suites
 ctest ran), timings.json, environment.json and one log per suite.
+
+`schemas` assigns every shipped file under files.roots in tests/verification.json to the first rule
+whose pattern matches: validators to run here, a loader (the suite or check that loads it) or a
+class that is not validated (docs, third-party, ...). An unassigned file is incomplete evidence. It
+needs jsonschema (scripts/dev/requirements-verify.txt) in a virtualenv:
+  python3 -m venv ~/.venvs/drift-verify && ~/.venvs/drift-verify/bin/pip install -r scripts/dev/requirements-verify.txt
 
 Exit codes: 0 every selected requirement met, 1 a test or product failure, 2 an invalid
 selection, a missing prerequisite or incomplete evidence.
@@ -622,6 +629,247 @@ def cmd_quick(args) -> int:
     return exit_code
 
 
+# --- file formats ------------------------------------------------------------------------------
+
+SETUP_HINT = ("python3 -m venv ~/.venvs/drift-verify && "
+              "~/.venvs/drift-verify/bin/pip install -r scripts/dev/requirements-verify.txt")
+FILE_CLASSES = {"docs", "generated", "third-party", "invalid-fixture", "build-inputs"}
+MAGIC = {
+    ".png": lambda b: b.startswith(b"\x89PNG\r\n\x1a\n"),
+    ".webp": lambda b: b[:4] == b"RIFF" and b[8:12] == b"WEBP",
+    ".wav": lambda b: b[:4] == b"RIFF" and b[8:12] == b"WAVE",
+    ".mp4": lambda b: b[4:8] == b"ftyp",
+    ".ico": lambda b: b.startswith(b"\x00\x00\x01\x00"),
+    ".icns": lambda b: b.startswith(b"icns"),
+    ".ttf": lambda b: b[:4] in (b"\x00\x01\x00\x00", b"true", b"OTTO"),
+}
+TS_ARG = re.compile(r"%L?([1-9])")
+TS_NUMERUS = re.compile(r"%L?n")
+
+
+def glob_regex(pattern: str) -> re.Pattern:
+    out = ""
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out += "(?:.*/)?"
+            i += 3
+        elif pattern[i] == "*":
+            out += "[^/]*"
+            i += 1
+        else:
+            out += re.escape(pattern[i])
+            i += 1
+    return re.compile(out + r"\Z")
+
+
+def check_file_policy(policy: dict) -> list[str]:
+    errors = []
+    for rule in policy["rules"]:
+        kinds = [k for k in ("validators", "class", "loader") if k in rule]
+        if len(kinds) != 1:
+            errors.append(f"rule {rule['pattern']}: needs exactly one of validators, class, loader")
+        unknown = set(rule.get("validators", [])) - set(VALIDATORS)
+        if unknown:
+            errors.append(f"rule {rule['pattern']}: unknown validator {', '.join(sorted(unknown))}; "
+                          f"valid: {', '.join(VALIDATORS)}")
+        if "class" in rule and rule["class"] not in FILE_CLASSES:
+            errors.append(f"rule {rule['pattern']}: unknown class {rule['class']}; "
+                          f"valid: {', '.join(sorted(FILE_CLASSES))}")
+        if "schema" in rule and "json" not in rule.get("validators", []):
+            errors.append(f"rule {rule['pattern']}: schema needs the json validator")
+    return errors
+
+
+def assign_files(files: list[str], rules: list[dict]) -> tuple[dict[str, dict], list[str]]:
+    compiled = [(glob_regex(r["pattern"]), r) for r in rules]
+    assigned, unassigned = {}, []
+    for f in files:
+        rule = next((r for rx, r in compiled if rx.match(f)), None)
+        if rule is None:
+            unassigned.append(f)
+        else:
+            assigned[f] = rule
+    return assigned, unassigned
+
+
+def shipped_files(roots: list[str]) -> list[str]:
+    # Tracked plus untracked-but-not-ignored, so a new file is caught before it is committed.
+    out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", *roots],
+                         cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    return sorted({f for f in out.splitlines() if (ROOT / f).is_file()})
+
+
+def load_json(data: bytes) -> object:
+    def no_duplicates(pairs):
+        keys = [k for k, _ in pairs]
+        dup = sorted({k for k in keys if keys.count(k) > 1})
+        if dup:
+            raise ValueError(f"duplicate key {', '.join(map(repr, dup))}")
+        return dict(pairs)
+
+    def no_nonfinite(name):
+        raise ValueError(f"nonfinite number {name}")
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=no_duplicates, parse_constant=no_nonfinite)
+
+
+def validate_json(path: Path, ctx: dict) -> list[dict]:
+    try:
+        load_json(path.read_bytes())
+    except (UnicodeDecodeError, ValueError) as e:
+        return [{"severity": "error", "detail": str(e)}]
+    return []
+
+
+def external_refs(node: object) -> list[str]:
+    if isinstance(node, dict):
+        own = [v for k, v in node.items() if k in ("$ref", "$dynamicRef") and not str(v).startswith("#")]
+        return own + [r for v in node.values() for r in external_refs(v)]
+    if isinstance(node, list):
+        return [r for v in node for r in external_refs(v)]
+    return []
+
+
+def validate_json_schema(path: Path, ctx: dict) -> list[dict]:
+    try:
+        schema = load_json(path.read_bytes())
+    except (UnicodeDecodeError, ValueError) as e:
+        return [{"severity": "error", "detail": str(e)}]
+    jsonschema = ctx["jsonschema"]
+    if not isinstance(schema, dict) or schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
+        return [{"severity": "error", "detail": "not a Draft 2020-12 schema ($schema)"}]
+    found = [{"severity": "error", "detail": f"non-local reference {r}"} for r in external_refs(schema)]
+    try:
+        jsonschema.Draft202012Validator.check_schema(schema)
+    except jsonschema.SchemaError as e:
+        found.append({"severity": "error", "detail": f"invalid schema at /{'/'.join(map(str, e.path))}: {e.message}"})
+    return found
+
+
+def validate_against_schema(path: Path, schema_path: Path, ctx: dict) -> list[dict]:
+    jsonschema = ctx["jsonschema"]
+    if schema_path not in ctx["schemas"]:
+        ctx["schemas"][schema_path] = jsonschema.Draft202012Validator(load_json(schema_path.read_bytes()))
+    doc = load_json(path.read_bytes())
+    return [{"severity": "error", "detail": f"/{'/'.join(map(str, e.absolute_path))}: {e.message}"}
+            for e in sorted(ctx["schemas"][schema_path].iter_errors(doc), key=lambda e: list(map(str, e.absolute_path)))]
+
+
+def validate_xml(path: Path, ctx: dict) -> list[dict]:
+    try:
+        ET.parse(path)
+    except ET.ParseError as e:
+        return [{"severity": "error", "detail": f"not well-formed XML: {e}"}]
+    return []
+
+
+def validate_ts(path: Path, ctx: dict) -> list[dict]:
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as e:
+        return [{"severity": "error", "detail": f"not well-formed XML: {e}"}]
+    found = []
+    for context in root.iter("context"):
+        for msg in context.iter("message"):
+            source = msg.findtext("source") or ""
+            tr = msg.find("translation")
+            if tr is None or tr.get("type") in ("vanished", "obsolete"):
+                continue
+            forms = [n.text or "" for n in tr.findall("numerusform")] if msg.get("numerus") == "yes" else [tr.text or ""]
+            forms = [f for f in forms if f]
+            where = f"{context.findtext('name')}: {source!r}"
+            want = set(TS_ARG.findall(source))
+            for form in forms:
+                have = set(TS_ARG.findall(form))
+                if want - have:
+                    found.append({"severity": "error", "detail": f"{where}: translation {form!r} drops "
+                                  + ", ".join(f"%{d}" for d in sorted(want - have))})
+                if have - want:
+                    found.append({"severity": "error", "detail": f"{where}: translation {form!r} adds "
+                                  + ", ".join(f"%{d}" for d in sorted(have - want))})
+            if msg.get("numerus") == "yes" and TS_NUMERUS.search(source):
+                found += [{"severity": "warning", "kind": "plural-omits-%n",
+                           "detail": f"{where}: plural form {form!r} omits %n"}
+                          for form in forms if not TS_NUMERUS.search(form)]
+    return found
+
+
+def validate_magic(path: Path, ctx: dict) -> list[dict]:
+    check = MAGIC.get(path.suffix.lower())
+    if check is None:
+        return [{"severity": "error", "detail": f"no magic-byte signature for {path.suffix or 'files without an extension'}"}]
+    with path.open("rb") as fh:
+        head = fh.read(16)
+    return [] if check(head) else [{"severity": "error", "detail": f"content is not {path.suffix} (header {head[:12]!r})"}]
+
+
+VALIDATORS = {
+    "json": validate_json,
+    "json-schema": validate_json_schema,
+    "xml": validate_xml,
+    "ts": validate_ts,
+    "magic": validate_magic,
+}
+
+
+def check_files(assigned: dict[str, dict], ctx: dict) -> dict[str, list[dict]]:
+    results = {}
+    for f, rule in assigned.items():
+        path = ROOT / f
+        found = []
+        for vid in rule.get("validators", []):
+            found += VALIDATORS[vid](path, ctx)
+        if "schema" in rule and not found:
+            found += validate_against_schema(path, ROOT / rule["schema"], ctx)
+        if found:
+            results[f] = found
+    return results
+
+
+def cmd_schemas(args) -> int:
+    try:
+        import jsonschema
+    except ImportError:
+        print(f"jsonschema is not installed for {sys.executable}. Set up the verification venv:\n  {SETUP_HINT}\n"
+              f"then run: ~/.venvs/drift-verify/bin/python scripts/dev/verify.py schemas", file=sys.stderr)
+        return INCOMPLETE
+    policy = load_policy()["files"]
+    errors = check_file_policy(policy)
+    for e in errors:
+        print(f"INCOMPLETE policy: {e}")
+    if errors:
+        return INCOMPLETE
+    assigned, unassigned = assign_files(shipped_files(policy["roots"]), policy["rules"])
+    results = check_files(assigned, {"jsonschema": jsonschema, "schemas": {}})
+
+    errors = [(f, p) for f, ps in results.items() for p in ps if p["severity"] == "error"]
+    warnings: dict[str, list[tuple[str, dict]]] = {}
+    for f, ps in results.items():
+        for p in ps:
+            if p["severity"] == "warning":
+                warnings.setdefault(p["kind"], []).append((f, p))
+    for f, p in errors:
+        print(f"FAILED     {f}: {p['detail']}")
+    for f in unassigned:
+        print(f"INCOMPLETE {f}: no validator or class in tests/verification.json files.rules")
+    for kind, items in warnings.items():
+        per_file = {}
+        for f, _ in items:
+            per_file[f] = per_file.get(f, 0) + 1
+        print(f"WARNING    {kind}: {len(items)} ({', '.join(f'{f} {n}' for f, n in sorted(per_file.items()))})")
+        if args.verbose:
+            for f, p in items:
+                print(f"{'':11}{f}: {p['detail']}")
+    validated = sum(1 for r in assigned.values() if "validators" in r)
+    print(f"{len(assigned) + len(unassigned)} shipped file(s): {validated} validated, "
+          f"{len(assigned) - validated} assigned to a loader or class, {len(unassigned)} unassigned; "
+          f"{len(errors)} error(s), {sum(map(len, warnings.values()))} warning(s)")
+    if errors:
+        return FAILED
+    return INCOMPLETE if unassigned else OK
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -638,8 +886,10 @@ def main(argv: list[str] | None = None) -> int:
                        "or the whole profile for any other change (not for the pr profile)")
     quick.add_argument("--no-build", action="store_true", help="run what is already built")
     quick.add_argument("--list", action="store_true", help="list the build targets and selected suites, then exit")
+    schemas = sub.add_parser("schemas", help="validate the shipped data files before any build")
+    schemas.add_argument("--verbose", action="store_true", help="list every warning, not only the counts")
     args = ap.parse_args(argv)
-    return cmd_doctor(args) if args.command == "doctor" else cmd_quick(args)
+    return {"doctor": cmd_doctor, "quick": cmd_quick, "schemas": cmd_schemas}[args.command](args)
 
 
 if __name__ == "__main__":

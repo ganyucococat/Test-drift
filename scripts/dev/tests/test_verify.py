@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -226,6 +228,144 @@ class Ninja(unittest.TestCase):
         self.assertEqual(t["wallMs"], 900)
         self.assertEqual(t["summedMs"], 100 + 350 + 500)
         self.assertEqual(t["slowest"][0], {"output": "lib.so", "ms": 500})
+
+TS_HEAD = '<?xml version="1.0" encoding="utf-8"?>\n<TS version="2.1" language="vi"><context><name>C</name>'
+
+
+def ts(*messages: str) -> str:
+    return TS_HEAD + "".join(messages) + "</context></TS>"
+
+
+def numerus(source: str, *forms: str) -> str:
+    return (f'<message numerus="yes"><source>{source}</source><translation>'
+            + "".join(f"<numerusform>{f}</numerusform>" for f in forms) + "</translation></message>")
+
+
+class FileValidators(unittest.TestCase):
+    """Each validator against a known-good and a deliberately invalid example."""
+
+    @classmethod
+    def setUpClass(cls):
+        import jsonschema  # the verification venv: see verify.SETUP_HINT
+        cls.ctx = {"jsonschema": jsonschema, "schemas": {}}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def run_on(self, validator: str, name: str, data: str | bytes) -> list[dict]:
+        path = self.dir / name
+        path.write_bytes(data.encode() if isinstance(data, str) else data)
+        return verify.VALIDATORS[validator](path, self.ctx)
+
+    def details(self, found):
+        return " | ".join(p["detail"] for p in found)
+
+    def test_json(self):
+        self.assertEqual(self.run_on("json", "ok.json", '{"a": [1, 2.5, null]}'), [])
+        for bad, why in (('{"a": 1, "a": 2}', "duplicate key 'a'"), ('{"a": NaN}', "nonfinite"),
+                         ('{"a": Infinity}', "nonfinite"), ('{"a": 1,}', "Expecting"),
+                         (b'{"a": "\xff"}', "utf-8")):
+            self.assertIn(why, self.details(self.run_on("json", "bad.json", bad)))
+
+    def test_json_schema(self):
+        good = {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+                "properties": {"c": {"$ref": "#/$defs/c"}}, "$defs": {"c": {"type": "string"}}}
+        self.assertEqual(self.run_on("json-schema", "ok.schema.json", json.dumps(good)), [])
+        remote = dict(good, properties={"c": {"$ref": "https://example.org/c.json"}})
+        self.assertIn("non-local reference https://example.org/c.json",
+                      self.details(self.run_on("json-schema", "remote.schema.json", json.dumps(remote))))
+        invalid = dict(good, type="objekt")
+        self.assertIn("invalid schema", self.details(self.run_on("json-schema", "invalid.schema.json", json.dumps(invalid))))
+        draft7 = dict(good, **{"$schema": "http://json-schema.org/draft-07/schema#"})
+        self.assertIn("Draft 2020-12", self.details(self.run_on("json-schema", "d7.schema.json", json.dumps(draft7))))
+
+    def test_instance_against_schema(self):
+        schema = self.dir / "s.json"
+        schema.write_text(json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+                                      "additionalProperties": False, "properties": {"name": {"type": "string"}}}))
+        (self.dir / "ok.json").write_text('{"name": "x"}')
+        (self.dir / "bad.json").write_text('{"name": 1, "extra": true}')
+        rule = {"pattern": "*.json", "validators": ["json"], "schema": "s.json"}
+        with mock.patch.object(verify, "ROOT", self.dir):
+            results = verify.check_files({"ok.json": rule, "bad.json": rule}, self.ctx)
+        self.assertEqual(list(results), ["bad.json"])
+        text = self.details(results["bad.json"])
+        self.assertIn("'extra' was unexpected", text)
+        self.assertIn("/name: 1 is not of type 'string'", text)
+
+    def test_xml(self):
+        self.assertEqual(self.run_on("xml", "ok.svg", '<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>'), [])
+        self.assertIn("not well-formed", self.details(self.run_on("xml", "bad.svg", "<svg><g></svg>")))
+
+    def test_ts_placeholders(self):
+        good = ts('<message><source>Open %1 of %2</source><translation>Mở %L1 / %2</translation></message>',
+                  '<message><source>Gone %1</source><translation type="vanished">x</translation></message>',
+                  '<message><source>Todo %1</source><translation type="unfinished"></translation></message>',
+                  numerus("%n clips", "%n clip", "%Ln clips"))
+        self.assertEqual(self.run_on("ts", "ok.ts", good), [])
+        dropped = self.run_on("ts", "drop.ts", ts('<message><source>Open %1</source><translation>Mở</translation></message>'))
+        self.assertEqual([(p["severity"], p["detail"]) for p in dropped],
+                         [("error", "C: 'Open %1': translation 'Mở' drops %1")])
+        added = self.run_on("ts", "add.ts", ts(numerus("+%n more", "+%1 mục nữa")))
+        self.assertIn(("error", "C: '+%n more': translation '+%1 mục nữa' adds %1"),
+                      [(p["severity"], p["detail"]) for p in added])
+        plural = self.run_on("ts", "plural.ts", ts(numerus("%n clips", "one clip", "%n clips")))
+        self.assertEqual([(p["severity"], p["kind"]) for p in plural], [("warning", "plural-omits-%n")])
+        self.assertIn("not well-formed", self.details(self.run_on("ts", "broken.ts", TS_HEAD)))
+
+    def test_magic(self):
+        good = {"a.png": b"\x89PNG\r\n\x1a\n....", "a.webp": b"RIFF\0\0\0\0WEBPVP8 ", "a.wav": b"RIFF\0\0\0\0WAVEfmt ",
+                "a.mp4": b"\0\0\0\x20ftypisom", "a.ico": b"\0\0\1\0\1\0", "a.icns": b"icns\0\0\0\0",
+                "a.ttf": b"\0\1\0\0\0\x10"}
+        for name, data in good.items():
+            self.assertEqual(self.run_on("magic", name, data), [], name)
+            self.assertIn("content is not", self.details(self.run_on("magic", "bad" + name[1:], b"<html>not media")), name)
+        self.assertIn("no magic-byte signature", self.details(self.run_on("magic", "a.gif", b"GIF89a")))
+
+
+class FileRegistry(unittest.TestCase):
+    def test_glob(self):
+        rx = verify.glob_regex("src/qml/**/*.qml")
+        self.assertTrue(rx.match("src/qml/Main.qml"))
+        self.assertTrue(rx.match("src/qml/a/b/C.qml"))
+        self.assertFalse(rx.match("src/qml/a/C.qml.bak"))
+        self.assertFalse(verify.glob_regex("effects/*/*.bin").match("effects/a/b/c.bin"))
+
+    def test_first_rule_wins_and_unassigned_reported(self):
+        rules = [{"pattern": "**/README.md", "class": "docs"}, {"pattern": "**/*.md", "validators": ["xml"]},
+                 {"pattern": "**/*.json", "validators": ["json"]}]
+        assigned, unassigned = verify.assign_files(["e/README.md", "e/x.md", "e/a.json", "e/shader.frag"], rules)
+        self.assertEqual(assigned["e/README.md"]["class"], "docs")
+        self.assertEqual(assigned["e/x.md"]["validators"], ["xml"])
+        self.assertEqual(unassigned, ["e/shader.frag"])
+
+    def test_policy_errors(self):
+        errors = verify.check_file_policy({"rules": [
+            {"pattern": "a", "validators": ["jsn"]}, {"pattern": "b", "class": "doc"},
+            {"pattern": "c", "class": "docs", "loader": "X"}, {"pattern": "d", "validators": ["xml"], "schema": "s"},
+            {"pattern": "e", "loader": "EffectShaders"}]})
+        self.assertEqual(len(errors), 4, errors)
+
+    def test_registry_is_valid(self):
+        self.assertEqual(verify.check_file_policy(verify.load_policy()["files"]), [])
+
+    def test_unassigned_file_is_incomplete(self):
+        out = io.StringIO()
+        policy = {"files": {"roots": ["r"], "rules": [{"pattern": "**/*.json", "validators": ["json"]}]}}
+        with contextlib.redirect_stdout(out), mock.patch.object(verify, "load_policy", return_value=policy), \
+                mock.patch.object(verify, "shipped_files", return_value=["r/new.bin"]):
+            code = verify.main(["schemas"])
+        self.assertEqual(code, verify.INCOMPLETE)
+        self.assertIn("r/new.bin: no validator or class", out.getvalue())
+
+    def test_missing_jsonschema_is_incomplete(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.dict(sys.modules, {"jsonschema": None}):
+            code = verify.main(["schemas"])
+        self.assertEqual(code, verify.INCOMPLETE)
+        self.assertIn(verify.SETUP_HINT, err.getvalue())
 
 
 if __name__ == "__main__":
