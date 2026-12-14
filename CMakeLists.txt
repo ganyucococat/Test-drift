@@ -1484,6 +1484,8 @@ endif()
 
 qt_add_executable(drift
     src/app/main.cpp
+    src/app/QmlRunCheck.h
+    src/app/QmlRunCheck.cpp
     src/ui/imageproviders/DriftImageProvider.h
     src/ui/imageproviders/DriftImageProvider.cpp
     src/ui/imageproviders/segment/SegmentImageProvider.h

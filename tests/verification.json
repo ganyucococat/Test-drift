@@ -252,5 +252,61 @@
         ]
       }
     ]
+  },
+  "qml": {
+    "parentScenarios": {},
+    "nonvisual": {},
+    "harness": [
+      {
+        "name": "valid",
+        "files": [
+          "Valid_Preview.qml"
+        ],
+        "expect": "pass"
+      },
+      {
+        "name": "expected-diagnostic",
+        "files": [
+          "ExpectedDiagnostic_Preview.qml"
+        ],
+        "expect": "pass"
+      },
+      {
+        "name": "expected-count-mismatch",
+        "files": [
+          "ExpectedCountMismatch_Preview.qml"
+        ],
+        "expect": "fail"
+      },
+      {
+        "name": "missing-required-property",
+        "files": [
+          "MissingRequired_Preview.qml"
+        ],
+        "expect": "fail"
+      },
+      {
+        "name": "binding-loop",
+        "files": [
+          "BindingLoop_Preview.qml"
+        ],
+        "expect": "fail"
+      },
+      {
+        "name": "unready-loader",
+        "files": [
+          "UnreadyLoader_Preview.qml"
+        ],
+        "expect": "fail"
+      },
+      {
+        "name": "failed-batch",
+        "files": [
+          "Valid_Preview.qml",
+          "BindingLoop_Preview.qml"
+        ],
+        "expect": "fail"
+      }
+    ]
   }
 }

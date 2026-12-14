@@ -4,6 +4,7 @@
   doctor  check the tools, the build directory and the profile's CTest registrations
   quick   build the selected suites' test executables, run them and write a report
   schemas validate the shipped data files against the files registry, before any build
+  qml     smoke-load the editor, self-test the QML check, then load every preview fixture
 
 Suites labelled `qtest` (tests/CMakeLists.txt) are run directly from the command, working
 directory and environment CTest reports (`ctest --show-only=json-v1`), with QtTest's
@@ -629,6 +630,130 @@ def cmd_quick(args) -> int:
     return exit_code
 
 
+# --- QML runtime --------------------------------------------------------------------------------
+
+HARNESS_DIR = ROOT / "tests" / "qml-harness"
+DEV = Path(__file__).resolve().parent
+
+
+def run_json(cmd: list[str]) -> tuple[int, dict | None, str]:
+    print(f"$ {shlex.join(cmd)}", flush=True)
+    out = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    try:
+        return out.returncode, json.loads(out.stdout), out.stderr
+    except json.JSONDecodeError:
+        return out.returncode, None, out.stdout + out.stderr
+
+
+def harness_problems(case: dict, code: int, data: dict | None, log: str) -> list[dict]:
+    """A self-test case passes only when previews.py reported every file and the outcome matches."""
+    name = case["name"]
+    results = (data or {}).get("results", [])
+    if data is None or len(results) != len(case["files"]):
+        return [problem("harness-no-report", "qml:harness", f"previews.py exit {code}, no report: {log.strip()[-300:]}", name)]
+    failed = any(r["status"] == "fail" for r in results)
+    if case["expect"] == "fail" and not (failed and code == 1):
+        return [problem("harness-not-failing", "qml:harness", "a deliberately invalid fixture passed the QML check", name, True)]
+    if case["expect"] == "pass" and (failed or code != 0):
+        errors = [e for r in results for e in r["errors"]]
+        return [problem("harness-failing", "qml:harness", "; ".join(errors[:3]) or f"exit {code}", name, True)]
+    return []
+
+
+def cmd_qml(args) -> int:
+    build = Path(args.build_dir).resolve()
+    cache = read_cache(build)
+    policy = load_policy().get("qml", {})
+    plat = platform_key()
+    if not cache:
+        print(f"error: {build} is not a configured build directory (no CMakeCache.txt)", file=sys.stderr)
+        return INCOMPLETE
+    if cache.get("DRIFT_QML_PREVIEWS", "").upper() not in ("ON", "TRUE", "1"):
+        print(f"error: {build} needs -DDRIFT_QML_PREVIEWS=ON for the fixtures", file=sys.stderr)
+        return INCOMPLETE
+    # The previews and the editor need the real graphics path (Xvfb with Mesa on Linux, native
+    # windows elsewhere); offscreen draws GPU content blank and crashes in timeline painting.
+    if plat == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("error: no display; run under xvfb-run -a -s '-screen 0 1280x1024x24'", file=sys.stderr)
+        return INCOMPLETE
+
+    run_id = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
+    out_dir = build / "verification" / run_id
+    out_dir.mkdir(parents=True)
+    common = ["--build-dir", str(build), "--no-offscreen"]
+    py = sys.executable
+    problems: list[dict] = []
+    steps: dict = {}
+
+    smoke = [py, str(DEV / "smoke_load.py"), *common]
+    code, data, log = run_json([*smoke, "--json"])
+    (out_dir / "smoke.json").write_text(json.dumps(data, indent=1) if data else log)
+    steps["smoke"] = data
+    if data is None:
+        problems.append(problem("no-report", "qml:smoke", f"smoke_load.py exit {code}: {log.strip()[-300:]}"))
+    elif data["status"] != "ok":
+        problems.append(problem("smoke-failed", "qml:smoke", "; ".join((data["problems"] + data["issues"])[:3]),
+                                "Shell", True))
+    replays = {("qml:smoke", "Shell"): shlex.join([*smoke, "--keep"]), ("qml:smoke", None): shlex.join([*smoke, "--keep"])}
+
+    steps["harness"] = {}
+    for case in policy.get("harness", []):
+        files = [str(HARNESS_DIR / f) for f in case["files"]]
+        cmd = [py, str(DEV / "previews.py"), *common, "--load-only", "--out", str(out_dir / "harness" / case["name"]),
+               *[a for f in files for a in ("--file", f)]]
+        code, data, log = run_json([*cmd, "--json"])
+        found = harness_problems(case, code, data, log)
+        steps["harness"][case["name"]] = {"expect": case["expect"], "exit": code, "ok": not found}
+        problems += found
+        replays[("qml:harness", case["name"])] = shlex.join(cmd)
+
+    previews = [py, str(DEV / "previews.py"), *common, "--load-only"]
+    code, data, log = run_json([*previews, "--out", str(out_dir / "previews"), "--json"])
+    if data is None:
+        problems.append(problem("no-report", "qml:previews", f"previews.py exit {code}: {log.strip()[-300:]}"))
+        replays[("qml:previews", None)] = shlex.join(previews)
+    else:
+        results = data["results"]
+        steps["previews"] = {"total": len(results), "failed": sum(r["status"] == "fail" for r in results)}
+        for r in results:
+            if r["status"] == "fail":
+                problems.append(problem("fixture-failed", "qml:previews", "; ".join(r["errors"][:3]), r["label"], True))
+                replays[("qml:previews", r["label"])] = shlex.join([*previews, r["name"]])
+        if code != 0 and not steps["previews"]["failed"]:
+            problems.append(problem("no-report", "qml:previews", f"previews.py exit {code} with no failed fixture"))
+            replays[("qml:previews", None)] = shlex.join(previews)
+
+    # Reported, not enforced, until the types without a fixture are classified.
+    code, data, log = run_json([py, str(DEV / "previews.py"), "--inventory", "--json"])
+    steps["inventory"] = data["counts"] if data else None
+    if code == 2 and data and data["errors"]:
+        problems += [problem("inventory-policy", "qml:inventory", e) for e in data["errors"]]
+        replays[("qml:inventory", None)] = shlex.join([py, str(DEV / "previews.py"), "--inventory"])
+
+    for p in problems:
+        p["replay"] = replays[(p["suite"], p["case"])]
+    exit_code = exit_code_for(problems)
+    summary = {
+        "schemaVersion": 1,
+        "runId": run_id,
+        "profile": "qml",
+        "platform": plat,
+        "status": {OK: "passed", FAILED: "failed", INCOMPLETE: "incomplete"}[exit_code],
+        "exitCode": exit_code,
+        "problems": problems,
+        "steps": steps,
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out_dir / "environment.json").write_text(json.dumps(environment(build, cache, cache.get("CMAKE_BUILD_TYPE"), False), indent=2) + "\n")
+    for p in problems:
+        print(f"{p['severity'].upper():10} {p['kind']:26} {p['suite']}{'::' + p['case'] if p['case'] else ''}: {p['detail']}")
+        print(f"{'':10} replay: {p['replay']}")
+    if steps.get("inventory"):
+        print("inventory: " + ", ".join(f"{n} {c}" for c, n in steps["inventory"].items()))
+    print(f"{summary['status']}: report in {out_dir}")
+    return exit_code
+
+
 # --- file formats ------------------------------------------------------------------------------
 
 SETUP_HINT = ("python3 -m venv ~/.venvs/drift-verify && "
@@ -888,8 +1013,10 @@ def main(argv: list[str] | None = None) -> int:
     quick.add_argument("--list", action="store_true", help="list the build targets and selected suites, then exit")
     schemas = sub.add_parser("schemas", help="validate the shipped data files before any build")
     schemas.add_argument("--verbose", action="store_true", help="list every warning, not only the counts")
+    qml = sub.add_parser("qml", help="smoke-load the editor and load every preview fixture under the QML check")
+    qml.add_argument("--build-dir", default="build-dev", help="build directory with DRIFT_QML_PREVIEWS=ON (default: build-dev)")
     args = ap.parse_args(argv)
-    return {"doctor": cmd_doctor, "quick": cmd_quick, "schemas": cmd_schemas}[args.command](args)
+    return {"doctor": cmd_doctor, "quick": cmd_quick, "schemas": cmd_schemas, "qml": cmd_qml}[args.command](args)
 
 
 if __name__ == "__main__":
