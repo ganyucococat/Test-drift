@@ -261,6 +261,15 @@ drift_copy_effects(tst_editorstate)
 drift_copy_audio_effects(tst_editorstate)
 drift_copy_transitions(tst_editorstate)
 
+# Open/seek/cancel/close cycles against one editor session; checks ownership, workers and cache
+# bounds after each. DRIFT_LIFECYCLE_FULL=1 adds the 50-cycle row.
+qt_add_executable(tst_lifecycle tst_lifecycle.cpp)
+target_include_directories(tst_lifecycle PRIVATE ../src)
+target_link_libraries(tst_lifecycle PRIVATE Qt6::Test Qt6::Gui Qt6::Quick Qt6::Multimedia Qt6::Concurrent Qt6::Network drifttestapp driftapp driftcore driftengine)
+target_compile_definitions(tst_lifecycle PRIVATE DRIFT_VERSION="${PROJECT_VERSION}"
+    DRIFT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data")
+drift_add_test(NAME Lifecycle COMMAND tst_lifecycle)
+
 qt_add_executable(tst_playback
     tst_playback.cpp
     ../src/playback/PlaybackClock.cpp
@@ -755,15 +764,6 @@ if(NOT ANDROID AND NOT EMSCRIPTEN)
     drift_add_test(NAME Farm COMMAND tst_farm)
 endif()
 
-# scripts/dev/verify.py runs `qtest` suites itself to pass them QtTest's -o options for case-level
-# XML; ctest has no per-test extra arguments. Every test registered above is a QtTest binary
-# (qmltestrunner takes the same options) except the Translations CMake script.
-get_directory_property(_drift_qtest_suites TESTS)
-list(REMOVE_ITEM _drift_qtest_suites Translations)
-set_property(TEST ${_drift_qtest_suites} APPEND PROPERTY LABELS qtest)
-
-# Aggregate targets for test-only builds: they depend on the test executables and nothing else, so
-# they never build drift, the QML cache or tools/. The quick set is read from verification.json.
 # User-level behaviour cases (timeline.header.resize, export.cancel, ...), one function per case
 # and one data row per variant. The resize case loads the shipped QML from src/qml against a Drift
 # module the test registers itself (the real one is compiled into the drift executable), so
@@ -809,6 +809,15 @@ drift_copy_effects(tst_scenarios)
 drift_copy_audio_effects(tst_scenarios)
 drift_copy_transitions(tst_scenarios)
 
+# scripts/dev/verify.py runs `qtest` suites itself to pass them QtTest's -o options for case-level
+# XML; ctest has no per-test extra arguments. Every test registered above is a QtTest binary
+# (qmltestrunner takes the same options) except the Translations CMake script.
+get_directory_property(_drift_qtest_suites TESTS)
+list(REMOVE_ITEM _drift_qtest_suites Translations)
+set_property(TEST ${_drift_qtest_suites} APPEND PROPERTY LABELS qtest)
+
+# Aggregate targets for test-only builds: they depend on the test executables and nothing else, so
+# they never build drift, the QML cache or tools/. The quick set is read from verification.json.
 get_directory_property(_drift_test_targets BUILDSYSTEM_TARGETS)
 set(_drift_exe_targets "")
 foreach(_t IN LISTS _drift_test_targets)

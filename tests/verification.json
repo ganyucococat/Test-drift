@@ -41,6 +41,7 @@
         "ColorWheel",
         "PdfSource",
         "EditorState",
+        "Lifecycle",
         "Playback",
         "LayoutStore",
         "UpdateAsset",
@@ -96,6 +97,11 @@
     "android": [],
     "wasm": []
   },
+  "sanitizers": {
+    "lsanSuppressionCount": 8,
+    "ubsanSuppressionCount": 0,
+    "tsanSuppressionCount": 0
+  },
   "mandatoryEntryPoints": [
     {
       "suite": "Playback",
@@ -135,6 +141,7 @@
     "ColorWheel": {"isolation": ["pure"], "reason": "in-memory colour math"},
     "PdfSource": {"isolation": ["pure"], "reason": "PDFium addon absent: exercises the missing-runtime path only"},
     "EditorState": {"isolation": ["profile", "gpu", "encoder"], "reason": "toggles QStandardPaths test mode and swaps app names (DriftTest, DriftSweepTest, ...) around QSettings; GpuCompositor/CompositorService renders; spawns ffmpeg x264 fixtures"},
+    "Lifecycle": {"isolation": ["profile", "gpu", "encoder"], "reason": "main() points HOME and XDG_* at a QTemporaryDir and enables test mode (isolates only where Qt reads XDG/HOME); PlaybackEngine composites preview frames on GL; starts a preview proxy encode through libavcodec before cancelling it"},
     "Playback": {"isolation": ["pure"], "reason": "in-memory playback clock"},
     "LayoutStore": {"isolation": ["profile"], "reason": "QStandardPaths test mode as DriftTest/DriftTest; LayoutStore writes QSettings"},
     "UpdateAsset": {"isolation": ["pure"], "reason": "pure asset selection logic"},
@@ -183,6 +190,7 @@
     "Osc": {"isolation": ["profile", "port"], "reason": "QStandardPaths test mode as drift-test/osc with QSettings; binds fixed UDP ports 18471 and 18472 on loopback", "ports": [18471, 18472]},
     "Remote": {"isolation": ["profile"], "reason": "QStandardPaths test mode as drift-test/remote with QSettings; PhoneRemoteServer tries port 47890 and falls back to an ephemeral one"},
     "ProjectFolder": {"isolation": ["pure"], "reason": "writes only to QTemporaryDir"},
+    "Scenarios": {"isolation": ["profile", "gpu", "encoder"], "reason": "QStandardPaths test mode as DriftScenarioTest; PreferencesController, WorkspaceStore, ThemeManager and WindowBackdrop write QSettings; QQuickWindow scenes and exporter compositing on GL; ffmpeg CLI x264/AAC fixtures and libx264 exports"},
     "Farm": {"isolation": ["pure"], "reason": "loopback FarmHttpServer on an ephemeral port; two tiny 160x90 ffmpeg encodes into a QTemporaryDir"},
     "Translations": {"isolation": ["pure"], "reason": "runs lupdate against the checkout; no other suite touches i18n/"}
   },
@@ -190,7 +198,6 @@
     "roots": [
       "resources",
       "effects",
-    "Scenarios": {"isolation": ["profile", "gpu", "encoder"], "reason": "QStandardPaths test mode as DriftScenarioTest; PreferencesController, WorkspaceStore, ThemeManager and WindowBackdrop write QSettings; QQuickWindow scenes and exporter compositing on GL; ffmpeg CLI x264/AAC fixtures and libx264 exports"},
       "transitions",
       "animations",
       "audio-effects",

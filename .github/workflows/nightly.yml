@@ -399,6 +399,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # Every tools/sanitizers/*.supp entry is counted in tests/verification.json "sanitizers"; a
+      # suppression added without raising its count fails here, before anything is built.
+      - name: Check sanitizer suppression counts
+        run: python3 scripts/dev/verify.py suppressions
+
       - name: Check out addon content
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -533,11 +538,26 @@ jobs:
         env:
           DRIFT_ONNXRUNTIME_DIR: ${{ github.workspace }}/.ort/runtime
           DRIFT_STICKERS_DIR: ${{ github.workspace }}/drift-addons/staging/stickers-harmonyos/stickers
+          # The Lifecycle suite's 50-cycle row (tests/tst_lifecycle.cpp); PRs run only the 5-cycle one.
+          DRIFT_LIFECYCLE_FULL: "1"
         run: |
           export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/.deps/ffmpeg/lib:${LD_LIBRARY_PATH:-}"
           QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1280x1024x24" \
             ctest --preset ${{ matrix.preset }} --output-log ctest.log \
             --test-output-size-passed 2000000 --test-output-size-failed 20000000
+
+      # The test preset runs LSan with print_suppressions=1; this totals the "Suppressions used"
+      # tables from every test's output, so an entry that stops matching (or one that hides more
+      # than it used to) is visible in the job summary.
+      - name: Record suppression use
+        if: always() && matrix.preset == 'asan-ubsan' && (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
+        run: |
+          {
+            echo '### LSan suppressions used (leaks per entry)'
+            echo '```'
+            python3 scripts/dev/verify.py suppressions --log build-asan/Testing/Temporary/LastTest.log
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload sanitizer logs
         if: failure() && steps.test.outcome == 'failure'

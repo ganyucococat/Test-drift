@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -179,6 +180,41 @@ class Selection(unittest.TestCase):
             code = verify.main(["quick", "--build-dir", "/nonexistent", "--suite", "Nope"])
         self.assertEqual(code, verify.INCOMPLETE)
         self.assertIn("valid suites: Json, Playback, Translations", err.getvalue())
+
+    def run_case(self, case: str) -> tuple[int, list, str]:
+        """verify.py quick --suite Json --case <case> with the build and QtTest process mocked out."""
+        ran = []
+
+        def fake_run(name, info, selected, out_dir):
+            ran.append(selected)
+            return 0, green(), FINISHED, 0.1
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as build, \
+             mock.patch.object(verify, "resolve_config", return_value=({}, False, "Debug")), \
+             mock.patch.object(verify, "load_inventory", return_value=self.inv), \
+             mock.patch.object(verify, "load_targets", return_value={"tests": {}, "sources": {}}), \
+             mock.patch.object(verify, "qtest_functions", return_value=["initTestCase", "a", "cleanupTestCase"]), \
+             mock.patch.object(verify, "run_qtest", side_effect=fake_run), \
+             mock.patch.object(verify, "environment", return_value={}), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = verify.main(["quick", "--build-dir", build, "--suite", "Json", "--no-build", "--case", case])
+        return code, ran, err.getvalue()
+
+    def test_case_accepts_a_data_row(self):
+        code, ran, err = self.run_case("a:row 1")
+        self.assertEqual(code, verify.OK, err)
+        self.assertEqual(ran, ["a:row 1"])
+
+    def test_case_checks_the_function_of_a_data_row(self):
+        code, ran, err = self.run_case("b:row 1")
+        self.assertEqual(code, verify.INCOMPLETE)
+        self.assertEqual(ran, [])
+        self.assertIn("Json has no test function b", err)
+
+    def test_replay_keeps_the_data_row(self):
+        args = types.SimpleNamespace(build_dir="b", config=None)
+        self.assertIn("--case 'a:row 1'", verify.replay(args, "Json", "a:row 1"))
 
 
 class Scheduler(unittest.TestCase):
@@ -439,6 +475,90 @@ class FileRegistry(unittest.TestCase):
             code = verify.main(["schemas"])
         self.assertEqual(code, verify.INCOMPLETE)
         self.assertIn(verify.SETUP_HINT, err.getvalue())
+
+
+class Memory(unittest.TestCase):
+    CLEAN = "PASS   : tst::a()\nAddressSanitizer exit stats:\nStats: 0M malloced\n"
+    LEAK = ("=================================================================\n"
+            "==4242==ERROR: LeakSanitizer: detected memory leaks\n\n"
+            "Direct leak of 24 byte(s) in 1 object(s) allocated from:\n")
+    TABLE = ("-----------------------------------------------------\n"
+             "Suppressions used:\n"
+             "  count      bytes template\n"
+             "      3        96 libQt6Qml.so\n"
+             "      1         8 leak:not-a-real-entry\n"
+             "-----------------------------------------------------\n")
+
+    def check(self, code, log):
+        problems = verify.sanitizer_problems("S", code, log)
+        return kinds(problems), verify.memory_exit_code(problems)
+
+    def test_clean_exit_with_leak_check_passes(self):
+        self.assertEqual(self.check(0, self.CLEAN), (set(), verify.OK))
+
+    def test_report_fails_even_after_abort(self):
+        self.assertEqual(self.check(-6, self.LEAK), ({"sanitizer-report"}, verify.FAILED))
+        self.assertEqual(self.check(23, self.CLEAN + self.LEAK), ({"sanitizer-report"}, verify.FAILED))
+
+    def test_ubsan_runtime_error_is_a_report(self):
+        log = "src/core/x.cpp:12:5: runtime error: signed integer overflow\n"
+        self.assertEqual(self.check(1, log), ({"sanitizer-report"}, verify.FAILED))
+
+    def test_signal_without_report_is_incomplete(self):
+        self.assertEqual(self.check(-9, "PASS   : tst::a()\n"), ({"terminated"}, verify.INCOMPLETE))
+
+    def test_timeout_without_report_is_incomplete(self):
+        self.assertEqual(self.check(None, self.CLEAN), ({"terminated"}, verify.INCOMPLETE))
+
+    def test_exit_without_asan_exit_handler_is_incomplete(self):
+        self.assertEqual(self.check(0, "PASS   : tst::a()\n"), ({"no-leak-check"}, verify.INCOMPLETE))
+
+    def test_missing_leak_check_outranks_a_test_failure(self):
+        problems = [verify.problem("process-failed", "S", "exit code -9", failure=True),
+                    *verify.sanitizer_problems("S", -9, "")]
+        self.assertEqual(verify.memory_exit_code(problems), verify.INCOMPLETE)
+
+    def test_test_failure_with_leak_check_fails(self):
+        problems = [verify.problem("process-failed", "S", "exit code 1", failure=True),
+                    *verify.sanitizer_problems("S", 1, self.CLEAN)]
+        self.assertEqual(verify.memory_exit_code(problems), verify.FAILED)
+
+    def test_suppressions_used_sums_tables(self):
+        used = verify.suppressions_used("noise\n" + self.TABLE + "more\n" + self.TABLE)
+        self.assertEqual(used, {"libQt6Qml.so": 6, "leak:not-a-real-entry": 2})
+        self.assertEqual(verify.suppressions_used(self.CLEAN), {})
+
+    def test_suppression_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lsan.supp").write_text("# why\nleak:a\n\n  # indented comment\nleak:b\n")
+            (root / "ubsan.supp").write_text("# none\n")
+            (root / "tsan.supp").write_text("race:x\n")
+            exact = {"sanitizers": {"lsanSuppressionCount": 2, "ubsanSuppressionCount": 0, "tsanSuppressionCount": 1}}
+            self.assertEqual(verify.suppression_problems(exact, root), [])
+
+            grew = {"sanitizers": {**exact["sanitizers"], "lsanSuppressionCount": 1}}
+            problems = verify.suppression_problems(grew, root)
+            self.assertEqual(kinds(problems), {"suppressions-grew"})
+            self.assertEqual(verify.exit_code_for(problems), verify.FAILED)
+
+            shrank = {"sanitizers": {**exact["sanitizers"], "tsanSuppressionCount": 2}}
+            self.assertEqual(verify.exit_code_for(verify.suppression_problems(shrank, root)), verify.INCOMPLETE)
+
+            missing = {"sanitizers": {"lsanSuppressionCount": 2}}
+            self.assertEqual(kinds(verify.suppression_problems(missing, root)), {"suppression-policy"})
+
+    def test_committed_suppression_counts_match(self):
+        self.assertEqual(verify.suppression_problems(verify.load_policy()), [])
+
+    def test_memory_refuses_a_build_without_asan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "CMakeCache.txt").write_text("CMAKE_GENERATOR:INTERNAL=Ninja\nDRIFT_SANITIZE:STRING=thread\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = verify.main(["memory", "--preset", "asan-ubsan", "--build-dir", tmp])
+            self.assertEqual(code, verify.INCOMPLETE)
+            self.assertIn("not an ASan build", err.getvalue())
 
 
 if __name__ == "__main__":

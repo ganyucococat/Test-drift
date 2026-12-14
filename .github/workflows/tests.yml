@@ -411,6 +411,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # Every tools/sanitizers/*.supp entry is counted in tests/verification.json "sanitizers"; a
+      # suppression added without raising its count fails here, before anything is built.
+      - name: Check sanitizer suppression counts
+        run: python3 scripts/dev/verify.py suppressions
+
       - name: Check out addon content
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -552,6 +557,19 @@ jobs:
           QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1280x1024x24" \
             ctest --preset asan-ubsan --output-log ctest.log \
             --test-output-size-passed 2000000 --test-output-size-failed 20000000
+
+      # The test preset runs LSan with print_suppressions=1; this totals the "Suppressions used"
+      # tables from every test's output, so an entry that stops matching (or one that hides more
+      # than it used to) is visible in the job summary.
+      - name: Record suppression use
+        if: always() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
+        run: |
+          {
+            echo '### LSan suppressions used (leaks per entry)'
+            echo '```'
+            python3 scripts/dev/verify.py suppressions --log build-asan/Testing/Temporary/LastTest.log
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload sanitizer logs
         if: failure() && steps.test.outcome == 'failure'

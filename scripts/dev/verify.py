@@ -5,6 +5,8 @@
   quick   build the selected suites' test executables, run them and write a report
   schemas validate the shipped data files against the files registry, before any build
   qml     smoke-load the editor, self-test the QML check, then load every preview fixture
+  memory  run the lifetime cycles and the smoke load under ASan/LSan/UBSan
+  suppressions  check the sanitizer suppression counts against the recorded ones
 
 Suites labelled `qtest` (tests/CMakeLists.txt) are run directly from the command, working
 directory and environment CTest reports (`ctest --show-only=json-v1`), with QtTest's
@@ -25,6 +27,17 @@ the rest. The locks come from the `parallel` classification in tests/verificatio
 
 Reports go to <build>/verification/<run-id>/: summary.json, junit.xml (ctest's, for the suites
 ctest ran), timings.json, environment.json and one log per suite.
+
+`memory --preset asan-ubsan` runs the Lifecycle suite and the editor smoke load in a build configured
+with that preset (DRIFT_SANITIZE has `address`), under ASan/LSan/UBSan with halt-on-error and the
+suppressions in tools/sanitizers/. A step only counts as leak-checked when it ends with a sanitizer
+report (exit 1) or reaches the ASan runtime's exit handler (`atexit=1` prints "AddressSanitizer exit
+stats"); a step that was killed, timed out or died without a report did not run the leak check, and
+that is exit 2 whatever else it reported. It does not build: `cmake --build --preset asan-ubsan`.
+
+`suppressions` checks that every tools/sanitizers/*.supp holds exactly the number of entries
+recorded in tests/verification.json "sanitizers", so a suppression is never added silently. With
+--log it also totals the LSan "Suppressions used" tables in a test log (print_suppressions=1).
 
 `schemas` assigns every shipped file under files.roots in tests/verification.json to the first rule
 whose pattern matches: validators to run here, a loader (the suite or check that loads it) or a
@@ -535,7 +548,7 @@ def cmd_doctor(args) -> int:
 def replay(args, suite: str, case: str | None) -> str:
     cmd = ["python3", "scripts/dev/verify.py", "quick", "--build-dir", args.build_dir, "--suite", suite]
     if case:
-        cmd += ["--case", case.split(":")[0]]
+        cmd += ["--case", case]
     if args.config:
         cmd += ["--config", args.config]
     return shlex.join(cmd)
@@ -613,9 +626,11 @@ def cmd_quick(args) -> int:
             problems.append(problem("unsupported-property", n, f"direct run cannot reproduce {', '.join(info['unhandled'])}"))
             continue
         if args.case:
+            # QtTest takes `function` or `function:datatag`; only the function can be checked here.
             functions = qtest_functions(info)
-            if args.case not in functions:
-                print(f"error: {n} has no test function {args.case}\nvalid functions: {', '.join(functions)}", file=sys.stderr)
+            function = args.case.partition(":")[0]
+            if function not in functions:
+                print(f"error: {n} has no test function {function}\nvalid functions: {', '.join(functions)}", file=sys.stderr)
                 return INCOMPLETE
         qtest_names.append(n)
 
@@ -797,6 +812,163 @@ def cmd_qml(args) -> int:
         print(f"{'':10} replay: {p['replay']}")
     if steps.get("inventory"):
         print("inventory: " + ", ".join(f"{n} {c}" for c, n in steps["inventory"].items()))
+    print(f"{summary['status']}: report in {out_dir}")
+    return exit_code
+
+
+# --- sanitizers --------------------------------------------------------------------------------
+
+SANITIZERS = ROOT / "tools" / "sanitizers"
+PRESET_DIRS = {"asan-ubsan": "build-asan"}
+# The first line of an ASan/LSan/UBSan finding.
+SANITIZER_REPORT = re.compile(r"^.*(?:==\d+==ERROR: (?:AddressSanitizer|LeakSanitizer)|: runtime error: ).*$", re.M)
+# Printed by the ASan runtime's own atexit handler (ASAN_OPTIONS atexit=1), next to LSan's exit-time
+# leak check. Without it the process left by _exit, a signal or a kill, and no leak check ran.
+ASAN_EXIT_MARK = "AddressSanitizer exit stats:"
+SUPPRESSIONS_USED = re.compile(r"^Suppressions used:\n\s*count\s+bytes\s+template\n((?:[ \t]*\d+[ \t]+\d+[ \t]+\S.*\n?)*)", re.M)
+NO_LEAK_CHECK = {"terminated", "no-leak-check"}
+
+
+def sanitizer_env() -> dict:
+    return {
+        "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:abort_on_error=1:atexit=1:"
+                        "detect_stack_use_after_return=1:check_initialization_order=1",
+        "LSAN_OPTIONS": f"suppressions={SANITIZERS / 'lsan.supp'}:print_suppressions=1",
+        "UBSAN_OPTIONS": f"print_stacktrace=1:halt_on_error=1:suppressions={SANITIZERS / 'ubsan.supp'}",
+    }
+
+
+def sanitizer_problems(step: str, code: int | None, log: str) -> list[dict]:
+    """Whether a run under the sanitizers produced a leak-check verdict. code None means it timed out."""
+    report = SANITIZER_REPORT.search(log)
+    if report:
+        return [problem("sanitizer-report", step, report.group(0).strip(), failure=True)]
+    if code is None:
+        return [problem("terminated", step, "timed out and was killed with no sanitizer report; no leak check ran")]
+    if code < 0:
+        return [problem("terminated", step, f"died of signal {-code} with no sanitizer report; no leak check ran")]
+    if ASAN_EXIT_MARK not in log:
+        return [problem("no-leak-check", step, f"exit {code} without '{ASAN_EXIT_MARK}': the ASan exit "
+                        "handlers never ran, so neither did the leak check (not an ASan build, or _exit)")]
+    return []
+
+
+def memory_exit_code(problems: list[dict]) -> int:
+    # A step with no leak-check verdict leaves the run unproven even when it also failed.
+    if any(p["kind"] in NO_LEAK_CHECK for p in problems):
+        return INCOMPLETE
+    return exit_code_for(problems)
+
+
+def suppression_entries(path: Path) -> int:
+    return sum(1 for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#"))
+
+
+def suppression_problems(policy: dict, root: Path = SANITIZERS) -> list[dict]:
+    recorded = policy.get("sanitizers", {})
+    out = []
+    for tool in ("lsan", "ubsan", "tsan"):
+        key, path = f"{tool}SuppressionCount", root / f"{tool}.supp"
+        if key not in recorded:
+            out.append(problem("suppression-policy", path.name, f"tests/verification.json has no sanitizers.{key}"))
+            continue
+        n = suppression_entries(path)
+        if n > recorded[key]:
+            out.append(problem("suppressions-grew", path.name, f"{n} entries, {recorded[key]} recorded in "
+                               f"sanitizers.{key}: review the new entry and raise the count with it", failure=True))
+        elif n < recorded[key]:
+            out.append(problem("suppressions-shrank", path.name, f"{n} entries, {recorded[key]} recorded: "
+                               f"lower sanitizers.{key} so a later addition cannot reuse the slot"))
+    return out
+
+
+def suppressions_used(log: str) -> dict[str, int]:
+    """Leak counts per suppression template, summed over every LSan table in the log."""
+    used: dict[str, int] = {}
+    for table in SUPPRESSIONS_USED.finditer(log):
+        for line in table.group(1).splitlines():
+            count, _, template = line.split(None, 2)
+            used[template.strip()] = used.get(template.strip(), 0) + int(count)
+    return used
+
+
+def print_problems(problems: list[dict]) -> None:
+    for p in problems:
+        print(f"{p['severity'].upper():10} {p['kind']:26} {p['suite']}{'::' + p['case'] if p['case'] else ''}: {p['detail']}")
+
+
+def cmd_suppressions(args) -> int:
+    problems = suppression_problems(load_policy())
+    if args.log:
+        used = suppressions_used(Path(args.log).read_text(errors="replace"))
+        templates = [l.split(":", 1)[1].strip() for l in (SANITIZERS / "lsan.supp").read_text().splitlines()
+                     if l.strip() and not l.lstrip().startswith("#")]
+        for t in templates:
+            print(f"{used.get(t, 0):8} {t}")
+        for t in sorted(set(used) - set(templates)):
+            print(f"{used[t]:8} {t} (not in lsan.supp)")
+    print_problems(problems)
+    return exit_code_for(problems)
+
+
+def cmd_memory(args) -> int:
+    build = Path(args.build_dir or ROOT / PRESET_DIRS[args.preset]).resolve()
+    cache = read_cache(build)
+    if not cache:
+        print(f"error: {build} is not a configured build directory; run cmake --preset {args.preset}", file=sys.stderr)
+        return INCOMPLETE
+    if "address" not in cache.get("DRIFT_SANITIZE", "").split(";"):
+        print(f"error: {build} is not an ASan build (DRIFT_SANITIZE={cache.get('DRIFT_SANITIZE', '')!r}); "
+              f"configure it with cmake --preset {args.preset}", file=sys.stderr)
+        return INCOMPLETE
+    if platform_key() == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("error: no display; run under xvfb-run -a -s '-screen 0 1280x1024x24'", file=sys.stderr)
+        return INCOMPLETE
+    try:
+        inventory = load_inventory(build, None)
+    except SelectionError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return INCOMPLETE
+    if "Lifecycle" not in inventory:
+        print(f"error: {build} has no Lifecycle test registered", file=sys.stderr)
+        return INCOMPLETE
+
+    policy = load_policy()
+    run_id = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
+    out_dir = build / "verification" / run_id
+    out_dir.mkdir(parents=True)
+    os.environ.update(sanitizer_env())  # inherited by both steps
+    problems = suppression_problems(policy)
+    logs = []
+
+    code, xml_text, txt, _ = run_qtest("Lifecycle", inventory["Lifecycle"], None, out_dir)
+    _, found = reconcile_qtest("Lifecycle", code, xml_text, txt, policy["unsupported"].get(platform_key(), []), [], None)
+    problems += found + sanitizer_problems("Lifecycle", code, txt)
+    logs.append(txt)
+
+    smoke = [sys.executable, str(DEV / "smoke_load.py"), "--build-dir", str(build), "--no-offscreen",
+             "--timeout", str(args.timeout), "--keep"]
+    code, data, log = run_json([*smoke, "--json"])
+    if data is None:
+        problems.append(problem("no-report", "smoke", f"smoke_load.py exit {code}: {log.strip()[-300:]}"))
+    else:
+        drift_log = Path(data["log"]).read_text(errors="replace") if data.get("log") else ""
+        logs.append(drift_log)
+        (out_dir / "smoke.log").write_text(drift_log)
+        if data["status"] != "ok":
+            problems.append(problem("smoke-failed", "smoke", "; ".join((data["problems"] + data["issues"])[:3]), failure=True))
+        problems += sanitizer_problems("smoke", None if data["timedOut"] else data["exit"], drift_log)
+
+    used = suppressions_used("".join(logs))
+    exit_code = memory_exit_code(problems)
+    summary = {"schemaVersion": 1, "runId": run_id, "profile": "memory", "preset": args.preset,
+               "platform": platform_key(), "status": {OK: "passed", FAILED: "failed", INCOMPLETE: "incomplete"}[exit_code],
+               "exitCode": exit_code, "problems": problems, "suppressionsUsed": used}
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out_dir / "environment.json").write_text(json.dumps(environment(build, cache, cache.get("CMAKE_BUILD_TYPE"), False), indent=2) + "\n")
+    print_problems(problems)
+    for template, n in sorted(used.items()):
+        print(f"suppressed: {n:6} {template}")
     print(f"{summary['status']}: report in {out_dir}")
     return exit_code
 
@@ -1053,7 +1225,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--config", help="configuration to test on a multi-config generator")
     quick = sub.choices["quick"]
     quick.add_argument("--suite", action="append", help="CTest suite name instead of the profile's (repeatable)")
-    quick.add_argument("--case", help="run only this test function of the one --suite")
+    quick.add_argument("--case", help="run only this test function (or function:datatag row) of the one --suite")
     quick.add_argument("--changed", metavar="REF", help="select the suites whose test source changed since REF, "
                        "or the whole profile for any other change (not for the pr profile)")
     quick.add_argument("--no-build", action="store_true", help="run what is already built")
@@ -1064,8 +1236,15 @@ def main(argv: list[str] | None = None) -> int:
     schemas.add_argument("--verbose", action="store_true", help="list every warning, not only the counts")
     qml = sub.add_parser("qml", help="smoke-load the editor and load every preview fixture under the QML check")
     qml.add_argument("--build-dir", default="build-dev", help="build directory with DRIFT_QML_PREVIEWS=ON (default: build-dev)")
+    memory = sub.add_parser("memory", help="run the Lifecycle suite and the smoke load under ASan/LSan/UBSan")
+    memory.add_argument("--preset", required=True, choices=sorted(PRESET_DIRS), help="the sanitizer preset the build uses")
+    memory.add_argument("--build-dir", help="build directory configured with the preset (default: the preset's binaryDir)")
+    memory.add_argument("--timeout", type=int, default=600, help="seconds for the instrumented smoke load (default: 600)")
+    supp = sub.add_parser("suppressions", help="check the sanitizer suppression counts; --log totals LSan's use of them")
+    supp.add_argument("--log", help="test log with LSan 'Suppressions used' tables (ctest's LastTest.log)")
     args = ap.parse_args(argv)
-    return {"doctor": cmd_doctor, "quick": cmd_quick, "schemas": cmd_schemas, "qml": cmd_qml}[args.command](args)
+    return {"doctor": cmd_doctor, "quick": cmd_quick, "schemas": cmd_schemas, "qml": cmd_qml,
+            "memory": cmd_memory, "suppressions": cmd_suppressions}[args.command](args)
 
 
 if __name__ == "__main__":

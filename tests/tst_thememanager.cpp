@@ -23,6 +23,8 @@
 #include <QUrl>
 #include <QVariantList>
 
+#include <memory>
+
 #include <zlib.h>
 
 #include "ui/theme/ThemeTokens.h"
@@ -71,14 +73,17 @@ public:
     AppearancePreferencesStub prefs;
 };
 
+// Owned here rather than by the engine (singleton instances are CppOwnership); cleanupTestCase
+// deletes it after the engine that reads it and before the application goes away.
+EditorStateStub *g_editorStateStub = nullptr;
+
 EditorStateStub *editorStateStub()
 {
-    static EditorStateStub *stub = [] {
-        auto *created = new EditorStateStub;
-        qmlRegisterSingletonInstance("Drift", 1, 0, "EditorState", created);
-        return created;
-    }();
-    return stub;
+    if (!g_editorStateStub) {
+        g_editorStateStub = new EditorStateStub;
+        qmlRegisterSingletonInstance("Drift", 1, 0, "EditorState", g_editorStateStub);
+    }
+    return g_editorStateStub;
 }
 
 QByteArray themeAppearanceQml()
@@ -116,6 +121,7 @@ class ThemeManagerTest : public QObject
 private slots:
     void initTestCase();
     void init();
+    void cleanupTestCase();
 
     void builtinsLoadDarkAndLight();
     void graphiteAndFrostAreBuiltins();
@@ -152,7 +158,9 @@ private:
     static QColor tokenColor(const ThemeManager &manager, const char *path);
     // qmlRegisterSingletonInstance pins ThemeManager to the first engine that
     // touches it. Later engines get a null singleton, so every QML case shares this one.
-    static QQmlEngine *sharedEngine();
+    QQmlEngine *sharedEngine();
+
+    std::unique_ptr<QQmlEngine> m_engine;
 };
 
 void ThemeManagerTest::initTestCase()
@@ -173,6 +181,16 @@ void ThemeManagerTest::init()
     settings.remove(QStringLiteral("selection"));
     settings.remove(QStringLiteral("hotReload"));
     settings.sync();
+}
+
+// Every case deletes the QML objects it creates, so the engine goes first, then the singleton
+// instance it bound, all while the QGuiApplication still exists. ThemeManager::shared() is a
+// function-local static with CppOwnership; the engine never deletes it.
+void ThemeManagerTest::cleanupTestCase()
+{
+    m_engine.reset();
+    delete g_editorStateStub;
+    g_editorStateStub = nullptr;
 }
 
 QString ThemeManagerTest::themesDir() const
@@ -216,8 +234,9 @@ QColor ThemeManagerTest::tokenColor(const ThemeManager &manager, const char *pat
 
 QQmlEngine *ThemeManagerTest::sharedEngine()
 {
-    static QQmlEngine *engine = new QQmlEngine;
-    return engine;
+    if (!m_engine)
+        m_engine = std::make_unique<QQmlEngine>();
+    return m_engine.get();
 }
 
 void ThemeManagerTest::builtinsLoadDarkAndLight()
