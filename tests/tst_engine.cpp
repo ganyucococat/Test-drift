@@ -330,7 +330,6 @@ private slots:
     void faceSwapVertexAlphaRamps();
     void faceSwapPassThroughWithoutSource();
     void faceSwapDrawsSwappedFace();
-    void faceSwapMakeThumbnail();
     void beautyEffectsPassThroughWithoutContours();
     void face111MappingMatchesGpuPixelReference();
     void faceRetouchPackageLoads();
@@ -5318,95 +5317,6 @@ void EngineTest::faceSwapDrawsSwappedFace()
     QVERIFY(!chained.isNull());
     QVERIFY2(chained.pixelColor(2, 2).red() > out.pixelColor(2, 2).red(),
              "brightness after a face swap step did not apply");
-}
-
-// Generates effects/face_swap/thumbnail.png. Skipped unless DRIFT_FACE_SWAP_THUMB names an output
-// path, so it costs a normal run nothing.
-//
-// It lives here rather than in tools/effectthumbs because that tool only handles `backend: "gpu"`
-// packages — the compositor-only face backends are skipped outright, which is why face_mesh_3d's
-// thumbnail is a hand-made asset with no way to reproduce it. This one is a real render of the
-// effect through EffectProcessor, on two deliberately mismatched synthetic faces so the swap, the
-// feathered edge and the eye/mouth passthrough are all visible.
-void EngineTest::faceSwapMakeThumbnail()
-{
-    const QByteArray out = qgetenv("DRIFT_FACE_SWAP_THUMB");
-    if (out.isEmpty())
-        QSKIP("set DRIFT_FACE_SWAP_THUMB to regenerate");
-    if (!GpuEffectExecutor::instance().isAvailable())
-        QSKIP("GPU unavailable");
-    const EffectPresetEntry *def = effectDefForId(QStringLiteral("face_swap"));
-    QVERIFY(def);
-    const auto rest =
-        drift::loadFaceMeshRest(QDir(def->gpu.packageDir).filePath(QStringLiteral("mediapipe_face.bin")));
-    QVERIFY(rest);
-
-    const int S = 512;
-    auto paintFace = [&](QColor bg, QColor skin, QColor hair, QColor eye, QColor lip, bool stripes) {
-        QImage img(S, S, QImage::Format_RGBA8888);
-        img.fill(bg);
-        QPainter p(&img);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        if (stripes) {
-            p.setPen(Qt::NoPen);
-            p.setBrush(QColor(255, 255, 255, 12));
-            for (int i = -S; i < S * 2; i += 46)
-                p.drawRect(QRectF(i, 0, 20, S));
-        }
-        const QPointF c(S * 0.5, S * 0.5);
-        const double rx = S * 0.26, ry = S * 0.33;
-        p.setBrush(hair);
-        p.setPen(Qt::NoPen);
-        p.drawEllipse(QPointF(c.x(), c.y() - ry * 0.30), rx * 1.16, ry * 0.92);
-        p.setBrush(skin);
-        p.drawEllipse(c, rx, ry);
-        const double eyeY = c.y() - ry * 0.20, eyeDx = rx * 0.42;
-        for (double sx : {-1.0, 1.0}) {
-            p.setBrush(QColor(250, 250, 250));
-            p.drawEllipse(QPointF(c.x() + sx * eyeDx, eyeY), rx * 0.20, ry * 0.11);
-            p.setBrush(eye);
-            p.drawEllipse(QPointF(c.x() + sx * eyeDx, eyeY), rx * 0.095, rx * 0.095);
-        }
-        p.setBrush(skin.darker(115));
-        p.drawEllipse(QPointF(c.x(), c.y() + ry * 0.16), rx * 0.11, ry * 0.07);
-        p.setBrush(lip);
-        p.drawEllipse(QPointF(c.x(), c.y() + ry * 0.48), rx * 0.34, ry * 0.11);
-        p.end();
-        return img;
-    };
-
-    // The frame being edited: cool, and the face whose eyes and mouth stay.
-    const QImage frame = paintFace(QColor(32, 40, 58), QColor(122, 142, 172), QColor(44, 54, 74),
-                                   QColor(40, 78, 120), QColor(96, 104, 130), true);
-    // The photo the identity comes from: warm, and clearly a different person.
-    const QImage photo = paintFace(QColor(60, 40, 34), QColor(238, 178, 132), QColor(104, 56, 32),
-                                   QColor(104, 60, 24), QColor(214, 88, 78), false);
-
-    QTemporaryDir dir;
-    QVERIFY(dir.isValid());
-    const QString photoPath = dir.filePath(QStringLiteral("photo.png"));
-    QVERIFY(photo.save(photoPath));
-
-    drift::FaceTrack track;
-    track.fps = 1;
-    track.frames.append(drift::FaceTrackFrame{{faceSwapTestAnchors(*rest, 0.26)}});
-    QString e;
-    { const auto faceTrackResult = drift::writeFaceTrack(drift::faceSwapSourcePath(photoPath), track); QVERIFY2(faceTrackResult, qPrintable(faceTrackResult.error_or(QString()))); }
-
-    drift::Effect effect;
-    effect.catalogId = QStringLiteral("face_swap");
-    effect.parameters.insert(QStringLiteral("sourceImage"), photoPath);
-    effect.parameters.insert(QStringLiteral("colorMatch"), 0.12);
-    effect.parameters.insert(QStringLiteral("keepEyes"), 0.85);
-    effect.parameters.insert(QStringLiteral("keepMouth"), 0.6);
-    effect.parameters.insert(QStringLiteral("feather"), 0.22);
-
-    const QImage result =
-        EffectProcessor::applyEffects(frame, {effect}, 0, {faceSwapTestAnchors(*rest, 0.26)});
-    QVERIFY(!result.isNull());
-    QVERIFY(result.convertToFormat(QImage::Format_RGBA8888)
-                .scaled(256, 256, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                .save(QString::fromUtf8(out), "PNG"));
 }
 
 void EngineTest::beautyEffectsPassThroughWithoutContours()
