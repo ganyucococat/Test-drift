@@ -1899,6 +1899,9 @@ void EngineTest::sceneCameraClipDrivesTheWholeTimeline()
     QVERIFY(!before.isNull());
     const double restX = centroidX(before);
     QVERIFY(restX > 0.0);
+    const QImage beforeAtZero = compositor.compositeAt(0);
+    QVERIFY(!beforeAtZero.isNull());
+    QCOMPARE(beforeAtZero.size(), before.size());
 
     // Add a camera that pans from rest at 0 s to +40 px at 2 s, exactly as the UI would: a Camera
     // clip on a Camera track, animated through the clip's ordinary transform tracks.
@@ -1918,8 +1921,10 @@ void EngineTest::sceneCameraClipDrivesTheWholeTimeline()
     QVERIFY(withCamera.items.at(0).layer.viewActive);
 
     // At 0 s the camera is at rest, so the frame has to be exactly what it was before it existed.
-    QCOMPARE(compositor.compositeAt(0), compositor.compositeAt(0));
     const QImage atRest = compositor.compositeAt(0);
+    QVERIFY(!atRest.isNull());
+    QCOMPARE(atRest.size(), beforeAtZero.size());
+    QCOMPARE(atRest, beforeAtZero);
     QVERIFY(std::abs(centroidX(atRest) - restX) < 0.5);
 
     // By 2 s the camera has panned right, so the card has moved left.
