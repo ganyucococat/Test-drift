@@ -2820,7 +2820,9 @@ void EditorStateTest::recoverySnapshotSkipsAnUnchangedProject()
     // Nothing changed since: no rewrite. (The file is removed behind its back to see that.)
     QVERIFY(QFile::remove(recovery));
     state.projectFile()->flushRecoverySnapshot();
-    QTest::qWait(200);
+    // A rewrite would be queued synchronously by the flush.
+    QVERIFY(!state.projectFile()->m_recoveryPromotePending);
+    QVERIFY(!state.projectFile()->m_recoveryWrite.isRunning());
     QVERIFY(!QFileInfo::exists(recovery));
 
     // An edit, or an undo, is a change again.
