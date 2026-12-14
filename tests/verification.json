@@ -84,7 +84,8 @@
         "MidiSurfaces",
         "Osc",
         "Remote",
-        "ProjectFolder"
+        "ProjectFolder",
+        "Scenarios"
       ]
     }
   },
@@ -189,6 +190,7 @@
     "roots": [
       "resources",
       "effects",
+    "Scenarios": {"isolation": ["profile", "gpu", "encoder"], "reason": "QStandardPaths test mode as DriftScenarioTest; PreferencesController, WorkspaceStore, ThemeManager and WindowBackdrop write QSettings; QQuickWindow scenes and exporter compositing on GL; ffmpeg CLI x264/AAC fixtures and libx264 exports"},
       "transitions",
       "animations",
       "audio-effects",

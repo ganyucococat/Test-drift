@@ -764,6 +764,51 @@ set_property(TEST ${_drift_qtest_suites} APPEND PROPERTY LABELS qtest)
 
 # Aggregate targets for test-only builds: they depend on the test executables and nothing else, so
 # they never build drift, the QML cache or tools/. The quick set is read from verification.json.
+# User-level behaviour cases (timeline.header.resize, export.cancel, ...), one function per case
+# and one data row per variant. The resize case loads the shipped QML from src/qml against a Drift
+# module the test registers itself (the real one is compiled into the drift executable), so
+# SearchIndex, WorkspaceStore, ToolCursor and WindowBackdrop, which live in drift, are compiled
+# here, with the theme, workspace and search-index resources the app embeds.
+qt_add_executable(tst_scenarios
+    tst_scenarios.cpp
+    ../src/app/editor/SearchIndex.cpp
+    ../src/app/editor/WorkspaceStore.cpp
+    ../src/ui/preview/ToolCursor.cpp
+    ../src/ui/theme/backdrop/WindowBackdrop.cpp
+    ${_drift_windowbackdrop_platform}
+)
+target_include_directories(tst_scenarios PRIVATE ../src)
+target_compile_definitions(tst_scenarios PRIVATE
+    DRIFT_VERSION="${PROJECT_VERSION}"
+    DRIFT_QML_DIR="${CMAKE_SOURCE_DIR}/src/qml"
+    ${DRIFT_BACKDROP_PLATFORM_DEFS})
+target_link_libraries(tst_scenarios PRIVATE Qt6::Test Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Multimedia Qt6::Concurrent
+    Qt6::Network drifttestapp driftapp driftcore driftengine FFmpeg::FFmpeg ${DRIFT_BACKDROP_PLATFORM_LIBS})
+qt_add_resources(tst_scenarios "scenario_themes"
+    PREFIX "/themes"
+    BASE "${CMAKE_SOURCE_DIR}/resources/themes"
+    FILES
+        "${CMAKE_SOURCE_DIR}/resources/themes/dark.json"
+        "${CMAKE_SOURCE_DIR}/resources/themes/light.json"
+        "${CMAKE_SOURCE_DIR}/resources/themes/graphite.json"
+        "${CMAKE_SOURCE_DIR}/resources/themes/frost.json"
+        "${CMAKE_SOURCE_DIR}/resources/themes/theme.schema.json"
+)
+qt_add_resources(tst_scenarios "scenario_workspaces"
+    PREFIX "/workspaces"
+    BASE ../resources/workspaces
+    FILES ${DRIFT_WORKSPACE_PRESET_FILES}
+)
+qt_add_resources(tst_scenarios "scenario_search_index"
+    PREFIX "/"
+    BASE ../resources
+    FILES ../resources/search-index.json
+)
+drift_add_test(NAME Scenarios COMMAND tst_scenarios)
+drift_copy_effects(tst_scenarios)
+drift_copy_audio_effects(tst_scenarios)
+drift_copy_transitions(tst_scenarios)
+
 get_directory_property(_drift_test_targets BUILDSYSTEM_TARGETS)
 set(_drift_exe_targets "")
 foreach(_t IN LISTS _drift_test_targets)
