@@ -2203,8 +2203,10 @@ void EditorStateTest::replaceInterruptedByNewProjectClearsBusyRow()
     QCOMPARE(finished.count(), 1);
     QCOMPARE(finished.first().at(0).toString(), ids.first());
     QCOMPARE(finished.first().at(1).toBool(), false);
-    // And it stays clear once the dropped probe would have landed.
-    QTest::qWait(500);
+    // And it stays clear once the dropped probe has landed: run it to completion, then deliver
+    // whatever it posted back.
+    QTRY_VERIFY_WITH_TIMEOUT(library.backgroundJobsIdle(), 30000);
+    QCoreApplication::processEvents();
     QVERIFY(state.bin()->replacingAssetId().isEmpty());
 }
 
@@ -12597,7 +12599,9 @@ void EditorStateTest::proxiesInPreviousFolderAreNotFoundUntilChosenAgain()
     QVERIFY(state.preferences()->setProxyFolder(folderB.path()).isEmpty());
     QTRY_VERIFY_WITH_TIMEOUT(scanned.count() >= 1, 30000);
     QCOMPARE(library.proxyState(id), QStringLiteral("none"));
-    QTest::qWait(300); // a late stale scan would show up here
+    // Every scan has finished, the stale one included: deliver what they posted back.
+    QTRY_VERIFY_WITH_TIMEOUT(library.backgroundJobsIdle(), 30000);
+    QCoreApplication::processEvents();
     QCOMPARE(library.proxyState(id), QStringLiteral("none"));
     QVERIFY(QFileInfo::exists(drift::folderProxyPath(QDir::cleanPath(folderA.path()), source, 360)));
 

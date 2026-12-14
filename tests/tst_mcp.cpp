@@ -6738,8 +6738,9 @@ void McpTest::refreshInFlightAcrossProjectReplaceIsDropped()
     QVERIFY(library.startRefreshProbe(0));
 
     QTRY_VERIFY_WITH_TIMEOUT(!library.isImportPending(assetId), 15000);
-    // Let a late first probe land, had it not been dropped.
-    QTest::qWait(200);
+    // Run the first probe to completion and deliver its result, had it not been dropped.
+    QTRY_VERIFY_WITH_TIMEOUT(library.backgroundJobsIdle(), 30000);
+    QCoreApplication::processEvents();
     QCOMPARE(state.project()->asset(assetId)->name, QStringLiteral("Custom"));
     QVERIFY(!library.isRefreshPending(assetId));
 }
@@ -6767,7 +6768,8 @@ void McpTest::replaceInFlightAcrossProjectReplaceIsDropped()
     QVERIFY(library.startReplaceProbe(0, other));
     library.setProject(state.project(), true);
     QVERIFY(!library.isImportPending(assetId));
-    QTest::qWait(500);
+    QTRY_VERIFY_WITH_TIMEOUT(library.backgroundJobsIdle(), 30000);
+    QCoreApplication::processEvents();
     QCOMPARE(probed.count(), 0);
     QCOMPARE(state.project()->asset(assetId)->path, QFileInfo(path).absoluteFilePath());
 }
@@ -15103,7 +15105,8 @@ void McpTest::proxySuggestionFollowsThePreference()
     const QString cancelledId = dispatcher.applyOne(QStringLiteral("import_media"), {{QStringLiteral("paths"), QJsonArray{cancelled}}})
                                     .value(QStringLiteral("assets")).toArray().first().toObject().value(QStringLiteral("id")).toString();
     library.cancelProxies();
-    QTest::qWait(500);
+    QTRY_VERIFY_WITH_TIMEOUT(library.backgroundJobsIdle(), 30000);
+    QCoreApplication::processEvents();
     QCOMPARE(library.proxyState(cancelledId), QStringLiteral("none"));
 
     // A clip whose generated proxy is already on disk: found, not encoded again.
@@ -15771,7 +15774,8 @@ void McpTest::bakeStaleBadgeFollowsSourcesAndSetup()
         QVERIFY(f.open(QIODevice::ReadWrite));
         QVERIFY(f.setFileTime(QDateTime::currentDateTime().addSecs(5), QFileDevice::FileModificationTime));
     }
-    QTest::qWait(500);
+    // Nothing watches the file: no debounced re-check is scheduled until the app-state signal.
+    QVERIFY(!state.bakes()->staleCheckPending());
     QCOMPARE(state.bakes()->staleCount(), 0);
     emit qGuiApp->applicationStateChanged(Qt::ApplicationActive);
     QTRY_COMPARE_WITH_TIMEOUT(state.bakes()->staleCount(), 1, 3000);
