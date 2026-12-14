@@ -728,6 +728,13 @@ if(NOT ANDROID AND NOT EMSCRIPTEN)
     add_test(NAME Farm COMMAND tst_farm)
 endif()
 
+# scripts/dev/verify.py runs `qtest` suites itself to pass them QtTest's -o options for case-level
+# XML; ctest has no per-test extra arguments. Every test registered above is a QtTest binary
+# (qmltestrunner takes the same options) except the Translations CMake script.
+get_directory_property(_drift_qtest_suites TESTS)
+list(REMOVE_ITEM _drift_qtest_suites Translations)
+set_property(TEST ${_drift_qtest_suites} APPEND PROPERTY LABELS qtest)
+
 if(DRIFT_FUZZ)
     add_subdirectory(fuzz)
 endif()

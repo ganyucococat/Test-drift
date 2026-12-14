@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 1,
+  "profiles": {
+    "quick": {
+      "requiredSuites": [
+        "Playback",
+        "Manip",
+        "TimelineWheel",
+        "WorkspaceStore",
+        "SearchIndex",
+        "Json"
+      ]
+    },
+    "pr": {
+      "requiredSuites": [
+        "MediaProbe",
+        "MediaRepair",
+        "InterchangeVegas",
+        "FFmpegAbi",
+        "Core",
+        "KeyframeView",
+        "PolylineDraft",
+        "TimelineWheel",
+        "ToastInput",
+        "MaskSelect",
+        "AutoZoom",
+        "CaptureWriter",
+        "CaptureRequest",
+        "RecordingLocation",
+        "StemSeparator",
+        "StemMask",
+        "Stft",
+        "FaceMask",
+        "TrackerOverlay",
+        "AudioDucking",
+        "BeatSync",
+        "Input",
+        "TitleTemplates",
+        "CurveEdit",
+        "Manip",
+        "ColorWheel",
+        "PdfSource",
+        "EditorState",
+        "Playback",
+        "LayoutStore",
+        "UpdateAsset",
+        "UiFont",
+        "AddonPackage",
+        "PackageCatalogs",
+        "AddonCatalog",
+        "MarketIdentity",
+        "Marketplace",
+        "Downloads",
+        "ProjectBundle",
+        "Engine",
+        "EffectShaders",
+        "Mcp",
+        "ViewJson",
+        "Json",
+        "McpGolden",
+        "ThemeManager",
+        "WindowBackdrop",
+        "WorkspaceStore",
+        "PresetStores",
+        "VoiceLibrary",
+        "SearchIndex",
+        "Tracking",
+        "Generators",
+        "Procedural",
+        "ProceduralPackages",
+        "AnimationPackage",
+        "ForgeDraft",
+        "ForgeDoc",
+        "NodeGraphModels",
+        "ForgeCompiler",
+        "ForgeExport",
+        "AudioForge",
+        "ForgeGraphMapping",
+        "AudioForgeMapping",
+        "Transform3d",
+        "CrashReport",
+        "CommandBar",
+        "ControlSurfaces",
+        "MidiSurfaces",
+        "Osc",
+        "Remote",
+        "ProjectFolder"
+      ]
+    }
+  },
+  "unsupported": {
+    "linux": [],
+    "windows": [],
+    "macos": [],
+    "android": [],
+    "wasm": []
+  },
+  "mandatoryEntryPoints": [
+    {
+      "suite": "Playback",
+      "case": "clockWallFallbackWhileRunning"
+    },
+    {
+      "suite": "WorkspaceStore",
+      "case": "builtinPresetInventory"
+    }
+  ]
+}

@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Run Drift's tests for a verification profile and reconcile the evidence.
+
+  doctor  check the tools, the build directory and the profile's CTest registrations
+  quick   run the profile's suites (or --suite ...) and write a report
+
+Suites labelled `qtest` (tests/CMakeLists.txt) are run directly from the command, working
+directory and environment CTest reports (`ctest --show-only=json-v1`), with QtTest's
+`-o <file>,xml -o -,txt`, because CTest cannot pass extra arguments to one test. Every other
+suite runs through ctest. Profiles, unsupported cases and mandatory entry points are in
+tests/verification.json.
+
+Reports go to <build>/verification/<run-id>/: summary.json, junit.xml (ctest's, for the suites
+ctest ran), timings.json, environment.json and one log per suite.
+
+Exit codes: 0 every selected requirement met, 1 a test or product failure, 2 an invalid
+selection, a missing prerequisite or incomplete evidence.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+POLICY = ROOT / "tests" / "verification.json"
+
+OK, FAILED, INCOMPLETE = 0, 1, 2
+# CTest's default per-test timeout when a test sets no TIMEOUT (DART_TESTING_TIMEOUT).
+CTEST_DEFAULT_TIMEOUT = 1500
+# The properties a direct run reproduces. Any other one would make it differ from ctest's run.
+DIRECT_RUN_PROPERTIES = {"WORKING_DIRECTORY", "ENVIRONMENT", "LABELS", "TIMEOUT"}
+SUITE_FUNCTIONS = {"initTestCase", "cleanupTestCase"}
+QT_FINISHED = re.compile(r"^\*{9} Finished testing of \S+ \*{9}$", re.M)
+
+
+class SelectionError(Exception):
+    pass
+
+
+def platform_key() -> str:
+    return {"win32": "windows", "darwin": "macos", "emscripten": "wasm"}.get(sys.platform, sys.platform)
+
+
+def problem(kind: str, suite: str | None, detail: str, case: str | None = None, failure: bool = False) -> dict:
+    return {"kind": kind, "suite": suite, "case": case, "detail": detail,
+            "severity": "failure" if failure else "incomplete"}
+
+
+# --- inventory and selection -------------------------------------------------------------------
+
+def parse_inventory(doc: dict) -> dict[str, dict]:
+    suites = {}
+    for t in doc["tests"]:
+        props = {p["name"]: p["value"] for p in t.get("properties", [])}
+        suites[t["name"]] = {
+            "command": t.get("command"),
+            "cwd": props.get("WORKING_DIRECTORY"),
+            "env": props.get("ENVIRONMENT", []),
+            "labels": props.get("LABELS", []),
+            "timeout": float(props.get("TIMEOUT", CTEST_DEFAULT_TIMEOUT)),
+            "unhandled": sorted(set(props) - DIRECT_RUN_PROPERTIES),
+        }
+    return suites
+
+
+def load_inventory(build: Path, config: str | None) -> dict[str, dict]:
+    cmd = ["ctest", "--test-dir", str(build), "--show-only=json-v1"] + (["-C", config] if config else [])
+    out = subprocess.run(cmd, capture_output=True, text=True)
+    if out.returncode != 0:
+        raise SelectionError(f"{shlex.join(cmd)} failed:\n{out.stderr.strip()}")
+    return parse_inventory(json.loads(out.stdout))
+
+
+def select_suites(inventory: dict, requested: list[str], required: list[str]) -> list[str]:
+    """The suites to run: --suite names, else the profile's. Raises on anything not registered."""
+    names = requested or required
+    unknown = [n for n in names if n not in inventory]
+    if unknown:
+        kind = "unknown --suite" if requested else "required suite not registered"
+        raise SelectionError(f"{kind}: {', '.join(unknown)}\nvalid suites: {', '.join(sorted(inventory))}")
+    if not names:
+        raise SelectionError("empty selection: no suites to run")
+    return list(dict.fromkeys(names))
+
+
+def build_config(cache: dict) -> tuple[bool, str | None]:
+    gen = cache.get("CMAKE_GENERATOR", "")
+    multi = "Multi-Config" in gen or gen.startswith(("Visual Studio", "Xcode"))
+    return multi, cache.get("CMAKE_BUILD_TYPE") or None
+
+
+def read_cache(build: Path) -> dict:
+    cache = {}
+    path = build / "CMakeCache.txt"
+    if not path.is_file():
+        return cache
+    for line in path.read_text(errors="replace").splitlines():
+        m = re.match(r"^([A-Za-z_][\w.-]*):[A-Z]+=(.*)$", line)
+        if m:
+            cache[m.group(1)] = m.group(2)
+    return cache
+
+
+# --- QtTest XML --------------------------------------------------------------------------------
+
+def parse_qtest_xml(text: str) -> list[dict]:
+    """Results from QtTest's `-o file,xml` (QXmlTestLogger) output; raises ET.ParseError when truncated.
+
+    Each data row is one Incident (pass, fail, skip, xfail, xpass or a blacklisted b* variant)
+    carrying its DataTag; an expected failure logs xfail and then the row's final incident.
+    """
+    root = ET.fromstring(text)
+    results = []
+    for fn in root.iter("TestFunction"):
+        name = fn.get("name")
+        dur = fn.find("Duration")
+        msecs = float(dur.get("msecs")) if dur is not None else None
+        for inc in fn.findall("Incident"):
+            tag = (inc.findtext("DataTag") or "").strip()
+            results.append({
+                "id": f"{name}:{tag}" if tag else name,
+                "function": name,
+                "tag": tag,
+                "outcome": inc.get("type"),
+                "reason": (inc.findtext("Description") or "").strip(),
+                "functionMsecs": msecs,
+            })
+    return results
+
+
+def match_unsupported(entries: list[dict], suite: str, result: dict) -> dict | None:
+    for e in entries:
+        if e["suite"] == suite and e["case"] in (result["id"], result["function"]) and e.get("reason"):
+            return e
+    return None
+
+
+def reconcile_qtest(suite: str, exit_code: int | None, xml_text: str | None, txt: str,
+                    unsupported: list[dict], mandatory: list[str], case: str | None) -> tuple[list[dict], list[dict]]:
+    """Results and problems of one direct QtTest run. exit_code None means it timed out."""
+    problems = []
+    if exit_code is None:
+        problems.append(problem("timeout", suite, "the process timed out", failure=True))
+    elif exit_code != 0:
+        problems.append(problem("process-failed", suite, f"exit code {exit_code}", failure=True))
+    if not QT_FINISHED.search(txt):
+        problems.append(problem("truncated-output", suite, "no 'Finished testing' line in the text output"))
+    if xml_text is None:
+        problems.append(problem("missing-report", suite, "QtTest wrote no XML report"))
+        return [], problems
+    try:
+        raw = parse_qtest_xml(xml_text)
+    except ET.ParseError as e:
+        problems.append(problem("truncated-report", suite, f"QtTest XML does not parse: {e}"))
+        return [], problems
+
+    # An expected failure logs xfail and then the row's own pass: fold them into one result.
+    results: dict[str, dict] = {}
+    for r in raw:
+        prev = results.get(r["id"])
+        if prev is None:
+            results[r["id"]] = r
+        elif prev["outcome"] == "xfail" and r["outcome"] in ("xfail", "pass"):
+            prev["outcome"] = "xfail"
+        else:
+            problems.append(problem("duplicate-result", suite, f"{r['id']} reported {prev['outcome']} and {r['outcome']}", r["id"]))
+            if r["outcome"] in ("fail", "xpass"):
+                results[r["id"]] = r
+
+    any_fail = False
+    for r in results.values():
+        o = r["outcome"]
+        if o in ("fail", "xpass"):
+            any_fail = True
+            detail = r["reason"] or o
+            if r["function"] == "initTestCase":
+                detail = f"initTestCase failed, so no test function ran: {detail}"
+            problems.append(problem("failed", suite, detail, r["id"], failure=True))
+        elif o.startswith("b"):
+            problems.append(problem("blacklisted", suite, f"{o}: QtTest BLACKLIST hides this result", r["id"]))
+        elif o == "skip":
+            entry = match_unsupported(unsupported, suite, r)
+            if entry:
+                r["outcome"] = "unsupported"
+                r["declaredReason"] = entry["reason"]
+            else:
+                problems.append(problem("unexpected-skip", suite, f"QSKIP not declared unsupported for {platform_key()}: {r['reason']}", r["id"]))
+
+    if exit_code == 0 and any_fail:
+        problems.append(problem("green-process-failed-xml", suite, "exit code 0 but the XML reports failures", failure=True))
+    if exit_code not in (0, None) and not any_fail:
+        problems.append(problem("failed-process-green-xml", suite, "the process failed but its XML has no failure", failure=True))
+
+    functions = {r["function"] for r in results.values()}
+    if not any_fail and not functions - SUITE_FUNCTIONS:
+        problems.append(problem("empty-selection", suite, f"no test function ran{f' for --case {case}' if case else ''}"))
+    if case is None:
+        for fn in mandatory:
+            if fn not in functions:
+                problems.append(problem("missing-entry-point", suite, f"mandatory entry point {fn} did not run", fn))
+    return list(results.values()), problems
+
+
+def exit_code_for(problems: list[dict]) -> int:
+    if any(p["severity"] == "failure" for p in problems):
+        return FAILED
+    return INCOMPLETE if problems else OK
+
+
+# --- running -----------------------------------------------------------------------------------
+
+def qtest_functions(info: dict) -> list[str]:
+    out = subprocess.run(info["command"] + ["-functions"], cwd=info["cwd"], env=suite_env(info),
+                         capture_output=True, text=True, timeout=120)
+    return [l.strip().removesuffix("()") for l in out.stdout.splitlines() if l.strip().endswith("()")]
+
+
+def suite_env(info: dict) -> dict:
+    env = dict(os.environ)
+    for kv in info["env"]:
+        k, _, v = kv.partition("=")
+        env[k] = v
+    return env
+
+
+def run_qtest(name: str, info: dict, case: str | None, out_dir: Path) -> tuple[int | None, str | None, str, float]:
+    xml_path = out_dir / f"{name}.qtest.xml"
+    log_path = out_dir / f"{name}.log"
+    cmd = info["command"] + ([case] if case else []) + ["-o", f"{xml_path},xml", "-o", "-,txt"]
+    start = time.monotonic()
+    with open(log_path, "w") as log:
+        log.write(f"$ {shlex.join(cmd)}\n")
+        log.flush()
+        proc = subprocess.Popen(cmd, cwd=info["cwd"], env=suite_env(info), stdout=log, stderr=subprocess.STDOUT)
+        try:
+            code = proc.wait(timeout=info["timeout"])
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            code = None
+    elapsed = time.monotonic() - start
+    xml_text = xml_path.read_text(errors="replace") if xml_path.is_file() else None
+    return code, xml_text, log_path.read_text(errors="replace"), elapsed
+
+
+def run_ctest(build: Path, names: list[str], config: str | None, out_dir: Path) -> tuple[int, dict[str, dict], list[dict]]:
+    junit = out_dir / "junit.xml"
+    log_path = out_dir / "ctest.log"
+    regex = "^(" + "|".join(re.escape(n) for n in names) + ")$"
+    cmd = ["ctest", "--test-dir", str(build), "--no-tests=error", "--output-on-failure",
+           "--output-junit", str(junit), "-R", regex] + (["-C", config] if config else [])
+    with open(log_path, "w") as log:
+        log.write(f"$ {shlex.join(cmd)}\n")
+        log.flush()
+        code = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
+    statuses: dict[str, dict] = {}
+    problems = []
+    if not junit.is_file():
+        problems.append(problem("missing-report", None, f"ctest wrote no {junit.name} (exit {code}); see ctest.log"))
+    else:
+        try:
+            for tc in ET.parse(junit).getroot().iter("testcase"):
+                statuses[tc.get("name")] = {"status": tc.get("status"), "seconds": float(tc.get("time") or 0)}
+        except ET.ParseError as e:
+            problems.append(problem("truncated-report", None, f"{junit.name} does not parse: {e}"))
+    for n in names:
+        st = statuses.get(n)
+        if st is None:
+            if junit.is_file():
+                problems.append(problem("missing-result", n, "ctest reported no result"))
+        elif st["status"] == "fail":
+            problems.append(problem("failed", n, "ctest reported failure; see ctest.log", failure=True))
+        elif st["status"] != "run":
+            problems.append(problem("unexpected-skip", n, f"ctest status {st['status']}"))
+    if code != 0 and not any(p["severity"] == "failure" for p in problems):
+        problems.append(problem("failed-process-green-xml", None, f"ctest exit code {code} but no failed test in junit.xml", failure=True))
+    return code, statuses, problems
+
+
+# --- timings and environment -------------------------------------------------------------------
+
+def ninja_last_session(log_text: str) -> dict | None:
+    """Steps of the last ninja run in a .ninja_log. Ninja appends each step as it finishes with
+    times relative to its own start, so a new run begins where the end time drops."""
+    rows = []
+    for line in log_text.splitlines():
+        parts = line.split("\t")
+        if line.startswith("#") or len(parts) < 5:
+            continue
+        start, end = int(parts[0]), int(parts[1])
+        if rows and end < rows[-1][1]:
+            rows = []
+        rows.append((start, end, parts[3], parts[4]))
+    if not rows:
+        return None
+    steps = {}
+    for start, end, output, cmd_hash in rows:
+        # A step with several outputs logs one line per output.
+        steps.setdefault((start, end, cmd_hash), output)
+    durations = sorted(((e - s, o) for (s, e, _), o in steps.items()), reverse=True)
+    return {
+        "steps": len(steps),
+        "wallMs": max(e for _, e, _ in steps) - min(s for s, _, _ in steps),
+        "summedMs": sum(d for d, _ in durations),
+        "slowest": [{"output": o, "ms": d} for d, o in durations[:15]],
+    }
+
+
+def run_text(cmd: list[str], cwd: Path | None = None) -> str | None:
+    if not shutil.which(cmd[0]):
+        return None
+    out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def environment(build: Path, cache: dict, config: str | None, multi: bool) -> dict:
+    compiler = cache.get("CMAKE_CXX_COMPILER")
+    version = run_text([compiler, "--version"]) if compiler else None
+    return {
+        "commit": run_text(["git", "rev-parse", "HEAD"], ROOT),
+        "dirty": bool(run_text(["git", "status", "--porcelain"], ROOT)),
+        "platform": platform_key(),
+        "machine": platform.platform(),
+        "python": platform.python_version(),
+        "buildDir": str(build),
+        "generator": cache.get("CMAKE_GENERATOR"),
+        "multiConfig": multi,
+        "config": config,
+        "buildType": cache.get("CMAKE_BUILD_TYPE"),
+        "compiler": compiler,
+        "compilerVersion": version.splitlines()[0] if version else None,
+        "cxxFlags": cache.get("CMAKE_CXX_FLAGS"),
+        "qtDir": cache.get("Qt6_DIR"),
+        "ccacheStats": run_text(["ccache", "--show-stats"]),
+        "cpuCount": os.cpu_count(),
+        "testWorkers": 1,
+        "env": {k: os.environ[k] for k in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM") if k in os.environ},
+    }
+
+
+# --- commands ----------------------------------------------------------------------------------
+
+def load_policy() -> dict:
+    return json.loads(POLICY.read_text())
+
+
+def resolve_config(build: Path, requested: str | None) -> tuple[dict, bool, str | None]:
+    cache = read_cache(build)
+    if not cache:
+        raise SelectionError(f"{build} is not a configured build directory (no CMakeCache.txt)")
+    multi, build_type = build_config(cache)
+    if multi and not requested:
+        raise SelectionError(f"{cache.get('CMAKE_GENERATOR')} is multi-config: pass --config "
+                             f"({cache.get('CMAKE_CONFIGURATION_TYPES', '')})")
+    return cache, multi, requested if multi else build_type
+
+
+def cmd_doctor(args) -> int:
+    issues = 0
+
+    def report(ok: bool, what: str, detail: str = "", warn_only: bool = False) -> None:
+        nonlocal issues
+        mark = "ok  " if ok else ("warn" if warn_only else "FAIL")
+        if not ok and not warn_only:
+            issues += 1
+        print(f"[{mark}] {what}{': ' + detail if detail else ''}")
+
+    for tool in ("cmake", "ctest"):
+        v = run_text([tool, "--version"])
+        report(v is not None, tool, v.splitlines()[0] if v else "not on PATH")
+    build = Path(args.build_dir)
+    cache = read_cache(build)
+    report(bool(cache), "build directory configured", str(build))
+    if not cache:
+        return INCOMPLETE
+    gen = cache.get("CMAKE_GENERATOR", "")
+    report(True, "generator", f"{gen}, CMAKE_BUILD_TYPE={cache.get('CMAKE_BUILD_TYPE', '')}")
+    if "Ninja" in gen:
+        make = cache.get("CMAKE_MAKE_PROGRAM", "ninja")
+        report(Path(make).is_file() or shutil.which(make) is not None, "ninja", make)
+    compiler = cache.get("CMAKE_CXX_COMPILER", "")
+    report(bool(compiler) and Path(compiler).is_file(), "C++ compiler", compiler or "not in CMakeCache.txt")
+    try:
+        _, _, config = resolve_config(build, args.config)
+        inventory = load_inventory(build, config)
+    except SelectionError as e:
+        report(False, "test inventory", str(e))
+        return INCOMPLETE
+    profiles = load_policy()["profiles"]
+    if args.profile not in profiles:
+        report(False, "profile", f"unknown {args.profile}; valid: {', '.join(profiles)}")
+        return INCOMPLETE
+    required = profiles[args.profile]["requiredSuites"]
+    missing = [n for n in required if n not in inventory]
+    report(not missing, f"required suites of profile '{args.profile}' registered",
+           f"missing {', '.join(missing)}" if missing else f"{len(required)} of {len(inventory)} registered")
+    unbuilt = [n for n in required if n in inventory and not inventory[n]["command"]]
+    report(not unbuilt, "required suites built", f"no executable for {', '.join(unbuilt)}" if unbuilt else "")
+    unlabelled = [n for n in required if n in inventory and "qtest" not in inventory[n]["labels"]]
+    report(not unlabelled, "required suites labelled qtest",
+           f"{', '.join(unlabelled)} (reconfigure; they run through ctest without case results)" if unlabelled else "",
+           warn_only=True)
+    if sys.platform.startswith("linux"):
+        display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        xvfb = shutil.which("xvfb-run")
+        report(bool(display or xvfb), "display",
+               f"DISPLAY/WAYLAND_DISPLAY={display}" if display else
+               (f"none; GL suites need `xvfb-run -a` ({xvfb})" if xvfb else "no display and no xvfb-run"),
+               warn_only=True)
+    return INCOMPLETE if issues else OK
+
+
+def replay(args, suite: str, case: str | None) -> str:
+    cmd = ["python3", "scripts/dev/verify.py", "quick", "--build-dir", args.build_dir, "--suite", suite]
+    if case:
+        cmd += ["--case", case.split(":")[0]]
+    if args.config:
+        cmd += ["--config", args.config]
+    return shlex.join(cmd)
+
+
+def cmd_quick(args) -> int:
+    policy = load_policy()
+    build = Path(args.build_dir).resolve()
+    plat = platform_key()
+    try:
+        if args.profile not in policy["profiles"]:
+            raise SelectionError(f"unknown --profile {args.profile}; valid: {', '.join(policy['profiles'])}")
+        cache, multi, config = resolve_config(build, args.config)
+        inventory = load_inventory(build, config)
+        names = select_suites(inventory, args.suite or [], policy["profiles"][args.profile]["requiredSuites"])
+        if args.case and len(names) != 1:
+            raise SelectionError("--case needs exactly one --suite")
+    except SelectionError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return INCOMPLETE
+
+    mandatory = {}
+    for e in policy["mandatoryEntryPoints"]:
+        mandatory.setdefault(e["suite"], []).append(e["case"])
+
+    if args.list:
+        for n in names:
+            info = inventory[n]
+            runner = "qtest" if "qtest" in info["labels"] else "ctest"
+            built = "built" if info["command"] else "NOT BUILT"
+            extra = f"  entry points: {', '.join(mandatory[n])}" if n in mandatory else ""
+            print(f"{n:24} {runner:6} {built}{extra}")
+        return OK
+
+    run_id = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
+    out_dir = build / "verification" / run_id
+    out_dir.mkdir(parents=True)
+    problems: list[dict] = []
+    suites: list[dict] = []
+    ctest_names = []
+    for n in names:
+        info = inventory[n]
+        if "qtest" not in info["labels"]:
+            ctest_names.append(n)
+            continue
+        if not info["command"]:
+            problems.append(problem("not-built", n, "ctest knows no executable for it; build the tests"))
+            continue
+        if info["unhandled"]:
+            problems.append(problem("unsupported-property", n, f"direct run cannot reproduce {', '.join(info['unhandled'])}"))
+            continue
+        if args.case:
+            functions = qtest_functions(info)
+            if args.case not in functions:
+                print(f"error: {n} has no test function {args.case}\nvalid functions: {', '.join(functions)}", file=sys.stderr)
+                return INCOMPLETE
+        print(f"--- {n}", flush=True)
+        code, xml_text, txt, elapsed = run_qtest(n, info, args.case, out_dir)
+        results, found = reconcile_qtest(n, code, xml_text, txt, policy["unsupported"].get(plat, []),
+                                         mandatory.get(n, []), args.case)
+        problems += found
+        suites.append({"name": n, "runner": "qtest", "exitCode": code, "seconds": round(elapsed, 3),
+                       "log": f"{n}.log", "report": f"{n}.qtest.xml" if xml_text is not None else None,
+                       "results": results})
+    if ctest_names:
+        for n in ctest_names:
+            if n in mandatory and not args.case:
+                problems.append(problem("missing-entry-point", n, "suite is not labelled qtest, so its entry points cannot be checked"))
+        print(f"--- ctest: {', '.join(ctest_names)}", flush=True)
+        code, statuses, found = run_ctest(build, ctest_names, config, out_dir)
+        problems += found
+        for n in ctest_names:
+            st = statuses.get(n, {})
+            suites.append({"name": n, "runner": "ctest", "exitCode": code, "seconds": st.get("seconds"),
+                           "status": st.get("status"), "log": "ctest.log", "results": []})
+
+    for p in problems:
+        p["replay"] = replay(args, p["suite"], p["case"]) if p["suite"] else replay(args, ctest_names[0], None)
+    exit_code = exit_code_for(problems)
+    summary = {
+        "schemaVersion": 1,
+        "runId": run_id,
+        "profile": args.profile,
+        "platform": plat,
+        "config": config,
+        "selection": names,
+        "case": args.case,
+        "status": {OK: "passed", FAILED: "failed", INCOMPLETE: "incomplete"}[exit_code],
+        "exitCode": exit_code,
+        "problems": problems,
+        "suites": suites,
+    }
+    ninja_log = build / ".ninja_log"
+    timings = {
+        "suites": {s["name"]: s["seconds"] for s in suites},
+        "cases": {f"{s['name']}::{r['function']}": r["functionMsecs"] for s in suites for r in s["results"]},
+        "ninja": ninja_last_session(ninja_log.read_text(errors="replace")) if ninja_log.is_file() else None,
+    }
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out_dir / "timings.json").write_text(json.dumps(timings, indent=2) + "\n")
+    (out_dir / "environment.json").write_text(json.dumps(environment(build, cache, config, multi), indent=2) + "\n")
+
+    for p in problems:
+        print(f"{p['severity'].upper():10} {p['kind']:26} {p['suite'] or ''}{'::' + p['case'] if p['case'] else ''}: {p['detail']}")
+        print(f"{'':10} replay: {p['replay']}")
+    print(f"{summary['status']}: {len(names)} suite(s); report in {out_dir}")
+    return exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+    for name, helptext in (("doctor", "check tools, build directory and registrations"),
+                           ("quick", "run the profile's suites and write a report")):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument("--build-dir", default="build-dev", help="configured CMake build directory (default: build-dev)")
+        p.add_argument("--profile", default="quick", help="profile in tests/verification.json (default: quick)")
+        p.add_argument("--config", help="configuration to test on a multi-config generator")
+    quick = sub.choices["quick"]
+    quick.add_argument("--suite", action="append", help="CTest suite name instead of the profile's (repeatable)")
+    quick.add_argument("--case", help="run only this test function of the one --suite")
+    quick.add_argument("--list", action="store_true", help="list the selected suites and exit")
+    args = ap.parse_args(argv)
+    return cmd_doctor(args) if args.command == "doctor" else cmd_quick(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
