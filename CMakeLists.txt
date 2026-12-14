@@ -613,6 +613,7 @@ add_library(driftcore STATIC
     src/core/effects/Mask.h
     src/core/effects/Mask.cpp
     src/core/tracking/MotionTracker.h
+    src/core/tracking/TrackingJson.cpp
     src/core/project/Transition.h
     src/core/project/Transition.cpp
     src/core/text/animation/TextParamSpec.h
