@@ -36,10 +36,17 @@ on:
         default: false
         type: boolean
       docker_tags:
-        description: "Comma-separated tags to push the Docker image to ghcr.io under; empty builds and smoke-tests without pushing"
+        description: "Non-empty stages the tested image on ghcr.io under a staging tag and returns its digest; the caller promotes it to these tags after its quality gate. Empty builds and smoke-tests without pushing"
         required: false
         default: ""
         type: string
+    outputs:
+      docker_image:
+        description: "ghcr.io repository of the staged Docker image; empty when nothing was staged"
+        value: ${{ jobs.docker.outputs.image }}
+      docker_digest:
+        description: "Digest of the staged Docker image; empty when nothing was staged"
+        value: ${{ jobs.docker.outputs.digest }}
 
 permissions:
   contents: read
@@ -247,12 +254,16 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: CutWire-Studios/Drift-Addons
+          # Pinned so a Drift-Addons push cannot change what this run tests. Bump deliberately,
+          # together with the effects/fonts the tests expect.
+          ref: ae18b2062ff4c082ee0d0c005a1d5f5e98e5871f
           path: drift-addons
           sparse-checkout: |
             staging/fonts-essentials/fonts
             staging/stickers-harmonyos/emoji-font
             staging/stickers-harmonyos/stickers
             staging/effects-core/effects
+            staging/effects-trending/effects
 
       # The DeepFilterNet3 and Silero VAD weights and the ONNX Runtime are gitignored in Drift-Addons,
       # so they come from the public packages release. Unpacked where the tests look for them.
@@ -698,12 +709,16 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: CutWire-Studios/Drift-Addons
+          # Pinned so a Drift-Addons push cannot change what this run tests. Bump deliberately,
+          # together with the effects/fonts the tests expect.
+          ref: ae18b2062ff4c082ee0d0c005a1d5f5e98e5871f
           path: drift-addons
           sparse-checkout: |
             staging/fonts-essentials/fonts
             staging/stickers-harmonyos/emoji-font
             staging/stickers-harmonyos/stickers
             staging/effects-core/effects
+            staging/effects-trending/effects
 
       # The DeepFilterNet3 and Silero VAD weights and the ONNX Runtime are gitignored in Drift-Addons,
       # so they come from the public packages release. Unpacked before the staging copy below, so
@@ -1267,12 +1282,16 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: CutWire-Studios/Drift-Addons
+          # Pinned so a Drift-Addons push cannot change what this run tests. Bump deliberately,
+          # together with the effects/fonts the tests expect.
+          ref: ae18b2062ff4c082ee0d0c005a1d5f5e98e5871f
           path: drift-addons
           sparse-checkout: |
             staging/fonts-essentials/fonts
             staging/stickers-harmonyos/emoji-font
             staging/stickers-harmonyos/stickers
             staging/effects-core/effects
+            staging/effects-trending/effects
 
       - name: Stage addon content where the tests expect it
         run: |
@@ -1557,12 +1576,16 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: CutWire-Studios/Drift-Addons
+          # Pinned so a Drift-Addons push cannot change what this run tests. Bump deliberately,
+          # together with the effects/fonts the tests expect.
+          ref: ae18b2062ff4c082ee0d0c005a1d5f5e98e5871f
           path: drift-addons
           sparse-checkout: |
             staging/fonts-essentials/fonts
             staging/stickers-harmonyos/emoji-font
             staging/stickers-harmonyos/stickers
             staging/effects-core/effects
+            staging/effects-trending/effects
 
       # makepkg refuses to run as root, and archlinux:base-devel's default
       # user is root — create an unprivileged builder with passwordless sudo
@@ -1706,12 +1729,17 @@ jobs:
         run: docker exec "${CI_CONTAINER}" chown -R "$(id -u):$(id -g)" "$(dirname "${RUNNER_WORKSPACE}")"
 
   # Headless Drift as an MCP server (docker/, docs/DOCKER.md), built from the x86_64 Arch package
-  # above. Every run smoke-tests the image; only a run given docker_tags pushes it, and only after
-  # the smoke test passed. amd64 only, like the package it installs.
+  # above. Every run smoke-tests the image; only a run given docker_tags stages it, and only after
+  # the smoke test passed. Staging pushes a digest under a staging-<sha> tag that no user pulls;
+  # the public tags are applied by the caller's promote job once its quality gate passes.
+  # amd64 only, like the package it installs.
   docker:
     name: Docker image (x86_64)
     runs-on: ubuntu-24.04
     needs: arch
+    outputs:
+      image: ${{ steps.stage.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -1726,21 +1754,10 @@ jobs:
           path: docker/pkg
 
       # ghcr.io refuses upper-case repository names, and the owner is CutWire-Studios.
-      - name: Compute image tags
-        id: tags
-        env:
-          DOCKER_TAGS: ${{ inputs.docker_tags }}
+      - name: Compute staging tag
+        id: stage
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/drift"
-          {
-            echo "tags<<EOF"
-            IFS=',' read -ra list <<< "${DOCKER_TAGS}"
-            for tag in "${list[@]}"; do
-              tag="$(echo "${tag}" | tr -d '[:space:]')"
-              if [ -n "${tag}" ]; then echo "${image}:${tag}"; fi
-            done
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/drift" >> "$GITHUB_OUTPUT"
           ls -l docker/pkg
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -1766,13 +1783,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Push image
+      - name: Stage image
+        id: push
         if: inputs.docker_tags != ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: docker
           push: true
-          tags: ${{ steps.tags.outputs.tags }}
+          tags: ${{ steps.stage.outputs.image }}:staging-${{ github.sha }}
           build-args: VERSION=${{ inputs.version }}
           provenance: mode=max
           sbom: true
