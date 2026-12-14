@@ -10,7 +10,9 @@
 
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTemporaryDir>
 
 namespace {
@@ -42,11 +44,46 @@ QImage testFrame()
     return frame;
 }
 
+// Reads the manifest of every package directly under the roots, without the catalog loader, so a
+// package the loader drops is still expected. First root wins on a duplicate id, as in the loader.
+QMap<QString, QString> gpuManifestsOnDisk(const QStringList &roots, const QString &manifestName,
+                                          bool requireGpuBackend)
+{
+    QMap<QString, QString> idToPackageDir;
+    for (const QString &root : roots) {
+        const QFileInfoList subdirs =
+            QDir(root).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo &info : subdirs) {
+            QFile file(QDir(info.absoluteFilePath()).filePath(manifestName));
+            if (!file.open(QIODevice::ReadOnly))
+                continue;
+            const QJsonObject object = QJsonDocument::fromJson(file.readAll()).object();
+            const QString id = object.value(QLatin1String("id")).toString(info.fileName());
+            if (requireGpuBackend && object.value(QLatin1String("backend")).toString() != QLatin1String("gpu"))
+                continue;
+            if (!idToPackageDir.contains(id))
+                idToPackageDir.insert(id, info.absoluteFilePath());
+        }
+    }
+    return idToPackageDir;
+}
+
+QMap<QString, QString> filtered(const QMap<QString, QString> &all, const QRegularExpression &filter)
+{
+    QMap<QString, QString> out;
+    for (auto it = all.cbegin(); it != all.cend(); ++it)
+        if (filter.match(it.key()).hasMatch())
+            out.insert(it.key(), it.value());
+    return out;
+}
+
 } // namespace
 
 // Compiles and runs every GPU package under DRIFT_TEST_EFFECT_ROOTS / DRIFT_TEST_TRANSITION_ROOTS
 // (path lists) once at its defaults, so a shader that fails to compile or link is caught without
-// opening the editor. DRIFT_TEST_ID_FILTER narrows it to ids matching a regular expression.
+// opening the editor. DRIFT_TEST_ID_FILTER narrows it to ids matching a regular expression; a filter
+// that matches no manifest fails. The effect list comes from the effect.json files on disk, and the
+// test fails for every expected id the catalog, the shader compile or the run drops.
 class EffectShadersTest : public QObject
 {
     Q_OBJECT
@@ -61,6 +98,8 @@ private:
     QStringList m_effectRoots;
     QStringList m_transitionRoots;
     QRegularExpression m_filter;
+    QMap<QString, QString> m_expectedEffects; // id -> package dir, from effect.json with backend "gpu"
+    QMap<QString, QString> m_expectedTransitions; // id -> package dir, from transition.json
 };
 
 void EffectShadersTest::initTestCase()
@@ -70,6 +109,18 @@ void EffectShadersTest::initTestCase()
     m_transitionRoots =
         rootsFromEnv("DRIFT_TEST_TRANSITION_ROOTS", {QString::fromUtf8(DRIFT_TEST_TRANSITIONS_DIR)});
     m_filter = QRegularExpression(qEnvironmentVariable("DRIFT_TEST_ID_FILTER", QStringLiteral(".*")));
+    QVERIFY2(m_filter.isValid(), qPrintable(m_filter.errorString()));
+    const QMap<QString, QString> effectsOnDisk =
+        gpuManifestsOnDisk(m_effectRoots, QStringLiteral("effect.json"), true);
+    const QMap<QString, QString> transitionsOnDisk =
+        gpuManifestsOnDisk(m_transitionRoots, QStringLiteral("transition.json"), false);
+    QVERIFY2(!effectsOnDisk.isEmpty() || !transitionsOnDisk.isEmpty(),
+             qPrintable(QStringLiteral("no gpu package manifest under ")
+                        + (m_effectRoots + m_transitionRoots).join(u',')));
+    m_expectedEffects = filtered(effectsOnDisk, m_filter);
+    m_expectedTransitions = filtered(transitionsOnDisk, m_filter);
+    QVERIFY2(!m_expectedEffects.isEmpty() || !m_expectedTransitions.isEmpty(),
+             "DRIFT_TEST_ID_FILTER matches no gpu effect or transition manifest");
     reloadEffectCatalog(m_effectRoots);
     reloadTransitionCatalog(m_transitionRoots);
     g_previous = qInstallMessageHandler(captureFailures);
@@ -81,26 +132,27 @@ void EffectShadersTest::everyEffectCompilesAndRuns()
         QSKIP("OpenGL offscreen context unavailable");
 
     const QImage frame = testFrame();
-    int checked = 0;
+    QSet<QString> executed;
     QStringList broken;
-    for (const EffectPresetEntry &def : effectCatalog()) {
-        if (!def.isGpu || !def.gpu.valid || !m_filter.match(def.meta.id).hasMatch())
+    for (auto it = m_expectedEffects.cbegin(); it != m_expectedEffects.cend(); ++it) {
+        const QString &id = it.key();
+        const EffectPresetEntry *def = effectDefForId(id);
+        if (!def) {
+            broken.append(id + QLatin1String(": not in the effect catalog (manifest failed to parse)"));
             continue;
-        // Names a variable `flat`, a reserved word in GLSL 330, so Mesa rejects it. Drop this once fixed.
-        if (def.meta.id == QLatin1String("oil_paint"))
+        }
+        if (!def->isGpu || !def->gpu.valid
+            || QFileInfo(def->gpu.packageDir).canonicalFilePath() != QFileInfo(it.value()).canonicalFilePath()) {
+            broken.append(id + QLatin1String(": catalog entry is not the valid gpu package ") + it.value());
             continue;
-        bool inRoot = false;
-        for (const QString &root : std::as_const(m_effectRoots))
-            inRoot = inRoot || def.gpu.packageDir.startsWith(QDir(root).absolutePath());
-        if (!inRoot)
-            continue;
+        }
 
         g_failures.clear();
         drift::Effect effect;
-        effect.catalogId = def.meta.id;
+        effect.catalogId = id;
         for (const drift::TimeUs time : {drift::TimeUs(0), drift::TimeUs(1'500'000)}) {
             const QImage out = EffectProcessor::applyEffects(frame, {effect}, time);
-            QVERIFY2(!out.isNull(), qPrintable(def.meta.id));
+            QVERIFY2(!out.isNull(), qPrintable(id));
             if (qEnvironmentVariableIsSet("DRIFT_TEST_REPORT_DIFF")) {
                 qint64 sum = 0;
                 const QImage a = frame.convertToFormat(QImage::Format_RGBA8888);
@@ -111,16 +163,19 @@ void EffectShadersTest::everyEffectCompilesAndRuns()
                                + qAbs(a.pixelColor(x, y).green() - b.pixelColor(x, y).green())
                                + qAbs(a.pixelColor(x, y).blue() - b.pixelColor(x, y).blue())
                                + qAbs(a.pixelColor(x, y).alpha() - b.pixelColor(x, y).alpha());
-                qInfo("%s t=%lld mean abs diff %.2f", qPrintable(def.meta.id), static_cast<long long>(time),
+                qInfo("%s t=%lld mean abs diff %.2f", qPrintable(id), static_cast<long long>(time),
                       double(sum) / (a.width() * a.height() * 4.0));
             }
         }
         if (!g_failures.isEmpty())
-            broken.append(def.meta.id + QLatin1String(": ") + g_failures.first());
-        ++checked;
+            broken.append(id + QLatin1String(": ") + g_failures.first());
+        else
+            executed.insert(id);
     }
-    qInfo("%d effect packages compiled and ran", checked);
+    qInfo("%lld of %lld expected gpu effect packages compiled and ran", static_cast<long long>(executed.size()),
+          static_cast<long long>(m_expectedEffects.size()));
     QVERIFY2(broken.isEmpty(), qPrintable(broken.join(QLatin1Char('\n'))));
+    QCOMPARE(executed, QSet<QString>(m_expectedEffects.keyBegin(), m_expectedEffects.keyEnd()));
 }
 
 void EffectShadersTest::everyTransitionCompilesAndRuns()
@@ -131,32 +186,39 @@ void EffectShadersTest::everyTransitionCompilesAndRuns()
     const QImage from = testFrame();
     QImage to = from;
     to.invertPixels();
-    int checked = 0;
+    QSet<QString> executed;
     QStringList broken;
-    for (const TransitionPresetEntry &def : transitionCatalog()) {
-        if (!def.gpu.valid || !m_filter.match(def.meta.id).hasMatch())
+    for (auto it = m_expectedTransitions.cbegin(); it != m_expectedTransitions.cend(); ++it) {
+        const QString &id = it.key();
+        const TransitionPresetEntry *def = transitionDefForId(id);
+        if (!def) {
+            broken.append(id + QLatin1String(": not in the transition catalog (manifest failed to parse)"));
             continue;
-        bool inRoot = false;
-        for (const QString &root : std::as_const(m_transitionRoots))
-            inRoot = inRoot || def.gpu.packageDir.startsWith(QDir(root).absolutePath());
-        if (!inRoot)
+        }
+        if (!def->gpu.valid
+            || QFileInfo(def->gpu.packageDir).canonicalFilePath() != QFileInfo(it.value()).canonicalFilePath()) {
+            broken.append(id + QLatin1String(": catalog entry is not the valid gpu package ") + it.value());
             continue;
+        }
 
         g_failures.clear();
         drift::Transition transition;
-        const QMap<QString, QVariant> params = resolvedTransitionParameters(transition, def);
+        const QMap<QString, QVariant> params = resolvedTransitionParameters(transition, *def);
         for (const double progress : {0.25, 0.5, 0.9}) {
             bool ok = false;
-            const QImage out = GpuEffectExecutor::instance().apply(def.meta.id, def.gpu, {from, to}, params, 0,
+            const QImage out = GpuEffectExecutor::instance().apply(id, def->gpu, {from, to}, params, 0,
                                                                    progress, &ok);
-            QVERIFY2(ok && !out.isNull(), qPrintable(def.meta.id));
+            QVERIFY2(ok && !out.isNull(), qPrintable(id));
         }
         if (!g_failures.isEmpty())
-            broken.append(def.meta.id + QLatin1String(": ") + g_failures.first());
-        ++checked;
+            broken.append(id + QLatin1String(": ") + g_failures.first());
+        else
+            executed.insert(id);
     }
-    qInfo("%d transition packages compiled and ran", checked);
+    qInfo("%lld of %lld expected transition packages compiled and ran", static_cast<long long>(executed.size()),
+          static_cast<long long>(m_expectedTransitions.size()));
     QVERIFY2(broken.isEmpty(), qPrintable(broken.join(QLatin1Char('\n'))));
+    QCOMPARE(executed, QSet<QString>(m_expectedTransitions.keyBegin(), m_expectedTransitions.keyEnd()));
 }
 
 // A "padding" effect paints everything outside the clip's own frame red. The clip is a 32 px square in
