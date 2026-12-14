@@ -34,6 +34,7 @@
 #include <QVector3D>
 #include <QVector4D>
 #include <atomic>
+#include <latch>
 
 #include <cmath>
 #include <complex>
@@ -17350,26 +17351,46 @@ void EngineTest::mixerSurvivesConcurrentClipAudioReset()
     AudioMixer mixer;
     mixer.setProject(&project);
 
-    std::atomic<bool> stop{false};
-    QScopedPointer<QThread> mixThread(QThread::create([&mixer, &stop] {
+    // Fixed counts keep the run bounded and the failure reproducible; a sustained TSan stress run is
+    // a separate job, so these stay small enough for PR CI.
+    constexpr int kMixCalls = 1500;
+    constexpr int kResetCalls = 3000;
+    std::latch startGate(3);
+    std::atomic<int> mixDone{0};
+    std::atomic<int> resetDone{0};
+    QScopedPointer<QThread> mixThread(QThread::create([&] {
         QVector<float> buffer(1024 * 2);
         drift::TimeUs t = 0;
-        while (!stop.load(std::memory_order_relaxed)) {
+        startGate.arrive_and_wait();
+        for (int i = 0; i < kMixCalls; ++i) {
             mixer.mix(t, 1024, kRate, buffer.data());
             t = (t + 21333) % 1'500'000;
+            mixDone.fetch_add(1, std::memory_order_relaxed);
         }
     }));
-    QScopedPointer<QThread> resetThread(QThread::create([&mixer, &stop] {
-        while (!stop.load(std::memory_order_relaxed))
+    QScopedPointer<QThread> resetThread(QThread::create([&] {
+        startGate.arrive_and_wait();
+        for (int i = 0; i < kResetCalls; ++i) {
             mixer.resetClipAudioState();
+            resetDone.fetch_add(1, std::memory_order_relaxed);
+        }
     }));
 
     mixThread->start();
     resetThread->start();
-    QThread::msleep(2000);
-    stop.store(true);
-    QVERIFY(mixThread->wait(10000));
-    QVERIFY(resetThread->wait(10000));
+    startGate.arrive_and_wait();
+    const bool mixFinished = mixThread->wait(30000);
+    const bool resetFinished = resetThread->wait(30000);
+    if (!mixFinished || !resetFinished) {
+        // A deadlock or livelock is a failure; the threads cannot be stopped safely, so leak them
+        // rather than block in the destructor.
+        mixThread.take();
+        resetThread.take();
+        QFAIL(qPrintable(QStringLiteral("timed out: mix %1/%2, reset %3/%4")
+                             .arg(mixDone.load()).arg(kMixCalls).arg(resetDone.load()).arg(kResetCalls)));
+    }
+    QCOMPARE(mixDone.load(), kMixCalls);
+    QCOMPARE(resetDone.load(), kResetCalls);
 }
 
 void EngineTest::audioEffectCatalogLoadsPackages()
