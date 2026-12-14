@@ -485,6 +485,7 @@ qt_add_executable(tst_thememanager tst_thememanager.cpp)
 target_include_directories(tst_thememanager PRIVATE ../src)
 target_compile_definitions(tst_thememanager PRIVATE
     "DRIFT_MAIN_CPP=\"${CMAKE_SOURCE_DIR}/src/app/main.cpp\""
+    "DRIFT_THEME_QML=\"${CMAKE_SOURCE_DIR}/src/qml/Theme.qml\""
 )
 target_link_libraries(tst_thememanager PRIVATE Qt6::Test Qt6::Qml Qt6::Quick drifttestzip drifttesttheme)
 qt_add_resources(tst_thememanager "drift_themes"
@@ -527,7 +528,6 @@ qt_add_executable(tst_windowbackdrop
 )
 target_include_directories(tst_windowbackdrop PRIVATE ../src)
 target_compile_definitions(tst_windowbackdrop PRIVATE
-    "DRIFT_MAIN_CPP=\"${CMAKE_SOURCE_DIR}/src/app/main.cpp\""
     ${DRIFT_BACKDROP_PLATFORM_DEFS}
 )
 target_link_libraries(tst_windowbackdrop PRIVATE Qt6::Test Qt6::Qml Qt6::Quick drifttestzip drifttesttheme ${DRIFT_BACKDROP_PLATFORM_LIBS})

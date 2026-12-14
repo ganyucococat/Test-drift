@@ -4,8 +4,11 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QQuickWindow>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QSignalSpy>
+#include <QSurfaceFormat>
 #include <QTemporaryDir>
 
 #include "ui/theme/ThemeManager.h"
@@ -20,7 +23,7 @@ private slots:
     void backdropResolution();
     void windowBackgroundAlpha();
     void translucentWindowsPersistsAndRequestsRestart();
-    void mainRequestsAlpha();
+    void startupSurfaceFormatRequestsAlpha();
     void attachIgnoresNull();
 
 private:
@@ -156,15 +159,45 @@ void WindowBackdropTest::translucentWindowsPersistsAndRequestsRestart()
     QCOMPARE(again.value(QStringLiteral("translucentWindows")).toBool(), false);
 }
 
-void WindowBackdropTest::mainRequestsAlpha()
+void WindowBackdropTest::startupSurfaceFormatRequestsAlpha()
 {
-    QFile mainFile(QStringLiteral(DRIFT_MAIN_CPP));
-    QVERIFY2(mainFile.open(QIODevice::ReadOnly | QIODevice::Text), qPrintable(mainFile.errorString()));
-    const QString source = QString::fromUtf8(mainFile.readAll());
-    QVERIFY(source.contains(QStringLiteral("WindowBackdrop::startupWantsAlphaBuffer()")));
-    QVERIFY(source.contains(QStringLiteral("WindowBackdrop::noteProcessTranslucency")));
-    QVERIFY(source.contains(QStringLiteral("setAlphaBufferSize(8)")));
-    QVERIFY(source.contains(QStringLiteral("QQuickWindow::setDefaultAlphaBuffer(true)")));
+    const QSurfaceFormat savedFormat = QSurfaceFormat::defaultFormat();
+    const bool savedAlpha = QQuickWindow::hasDefaultAlphaBuffer();
+    auto restore = qScopeGuard([&] {
+        QSurfaceFormat::setDefaultFormat(savedFormat);
+        QQuickWindow::setDefaultAlphaBuffer(savedAlpha);
+        WindowBackdrop::noteProcessTranslucency(false);
+        QSettings settings;
+        settings.beginGroup(QStringLiteral("Theme"));
+        settings.remove(QStringLiteral("translucentWindows"));
+    });
+
+    auto setPreference = [](bool on) {
+        QSettings settings;
+        settings.beginGroup(QStringLiteral("Theme"));
+        settings.setValue(QStringLiteral("translucentWindows"), on);
+        settings.sync();
+    };
+
+    setPreference(false);
+    QSurfaceFormat::setDefaultFormat(QSurfaceFormat());
+    QQuickWindow::setDefaultAlphaBuffer(false);
+    WindowBackdrop::applyStartupSurfaceFormat();
+    QVERIFY(QSurfaceFormat::defaultFormat().alphaBufferSize() != 8);
+    QVERIFY(!QQuickWindow::hasDefaultAlphaBuffer());
+    QVERIFY(!WindowBackdrop::shared()->translucencyActive());
+
+    // Mobile and web never get a translucent window, whatever the preference says.
+    setPreference(true);
+    if (!WindowBackdrop::startupWantsAlphaBuffer())
+        QSKIP("Platform does not allow translucent windows");
+
+    QSurfaceFormat::setDefaultFormat(QSurfaceFormat());
+    WindowBackdrop::applyStartupSurfaceFormat();
+    QCOMPARE(QSurfaceFormat::defaultFormat().alphaBufferSize(), 8);
+    QCOMPARE(QSurfaceFormat::defaultFormat().renderableType(), QSurfaceFormat::OpenGL);
+    QVERIFY(QQuickWindow::hasDefaultAlphaBuffer());
+    QVERIFY(WindowBackdrop::shared()->translucencyActive());
 }
 
 void WindowBackdropTest::attachIgnoresNull()

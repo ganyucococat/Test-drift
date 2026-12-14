@@ -929,6 +929,14 @@ bool ThemeManager::applySessionOverride(const QString &nameOrPath)
     return true;
 }
 
+bool ThemeManager::applyEnvironmentOverride()
+{
+    const QString themeOverride = qEnvironmentVariable("DRIFT_THEME");
+    if (themeOverride.isEmpty())
+        return false;
+    return applySessionOverride(themeOverride);
+}
+
 QUrl ThemeManager::overrideUrl(const QString &slot) const
 {
     if (!isValidSlotName(slot) || !m_userTheme || !isFolderTheme(m_sourcePath))
