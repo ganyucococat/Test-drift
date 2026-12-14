@@ -170,10 +170,46 @@ class Selection(unittest.TestCase):
         err = io.StringIO()
         with mock.patch.object(verify, "resolve_config", return_value=({}, False, "Debug")), \
              mock.patch.object(verify, "load_inventory", return_value=self.inv), \
+             mock.patch.object(verify, "load_targets", return_value={"tests": {}, "sources": {}}), \
              contextlib.redirect_stderr(err):
             code = verify.main(["quick", "--build-dir", "/nonexistent", "--suite", "Nope"])
         self.assertEqual(code, verify.INCOMPLETE)
         self.assertIn("valid suites: Json, Playback, Translations", err.getvalue())
+
+
+class ChangedSelection(unittest.TestCase):
+    targets = {
+        "tests": {"Playback": "tst_playback", "Json": "tst_json", "Core": "tst_core", "Translations": None},
+        "sources": {"tst_playback": ["tests/tst_playback.cpp", "src/playback/PlaybackClock.cpp"],
+                    "tst_json": ["tests/tst_json.cpp"], "tst_core": ["tests/tst_core.cpp"]},
+    }
+    profile = ["Playback", "Json"]
+
+    def test_test_source_selects_its_suite_only(self):
+        names, reasons = verify.select_changed(["tests/tst_core.cpp"], self.targets, self.profile)
+        self.assertEqual((names, reasons), (["Core"], []))
+
+    def test_product_source_broadens_to_the_profile(self):
+        names, reasons = verify.select_changed(["src/playback/PlaybackClock.cpp"], self.targets, self.profile)
+        self.assertEqual(names, self.profile)
+        self.assertIn("PlaybackClock.cpp", reasons[0])
+
+    def test_mixed_change_keeps_the_affected_suite_and_the_profile(self):
+        names, reasons = verify.select_changed(["tests/tst_core.cpp", "CMakeLists.txt"], self.targets, self.profile)
+        self.assertEqual(names, ["Core", "Playback", "Json"])
+        self.assertEqual(len(reasons), 1)
+
+    def test_suite_targets(self):
+        self.assertEqual(verify.suite_targets(self.targets, ["Playback", "Translations"]), (["tst_playback"], ["Translations"]))
+
+    def test_pr_profile_refuses_changed(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(verify, "resolve_config", return_value=({}, False, None)), \
+                mock.patch.object(verify, "load_inventory", return_value={"Json": {}}), \
+                mock.patch.object(verify, "load_targets", return_value=self.targets):
+            code = verify.main(["quick", "--build-dir", "/x", "--profile", "pr", "--changed", "HEAD"])
+        self.assertEqual(code, verify.INCOMPLETE)
+        self.assertIn("pr profile", err.getvalue())
 
 
 class Ninja(unittest.TestCase):

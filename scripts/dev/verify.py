@@ -2,13 +2,20 @@
 """Run Drift's tests for a verification profile and reconcile the evidence.
 
   doctor  check the tools, the build directory and the profile's CTest registrations
-  quick   run the profile's suites (or --suite ...) and write a report
+  quick   build the selected suites' test executables, run them and write a report
 
 Suites labelled `qtest` (tests/CMakeLists.txt) are run directly from the command, working
 directory and environment CTest reports (`ctest --show-only=json-v1`), with QtTest's
 `-o <file>,xml -o -,txt`, because CTest cannot pass extra arguments to one test. Every other
 suite runs through ctest. Profiles, unsupported cases and mandatory entry points are in
 tests/verification.json.
+
+Only the selected suites' executables are built (`cmake --build --target ...`, not `drift`), from
+the suite-to-target map CMake writes to <build>/verification-targets.json. --no-build skips that,
+--list prints the targets and suites without building. --changed <ref> narrows the selection to the
+suites whose test source changed since <ref> (plus staged, unstaged and untracked files); any other
+change (src/, headers, CMake, data) selects the whole profile instead. It is refused for the `pr`
+profile, which is release evidence.
 
 Reports go to <build>/verification/<run-id>/: summary.json, junit.xml (ctest's, for the suites
 ctest ran), timings.json, environment.json and one log per suite.
@@ -210,6 +217,65 @@ def reconcile_qtest(suite: str, exit_code: int | None, xml_text: str | None, txt
             if fn not in functions:
                 problems.append(problem("missing-entry-point", suite, f"mandatory entry point {fn} did not run", fn))
     return list(results.values()), problems
+
+
+# --- build and change selection ---------------------------------------------------------------
+
+def load_targets(build: Path) -> dict:
+    path = build / "verification-targets.json"
+    if not path.is_file():
+        raise SelectionError(f"{path} is missing; reconfigure {build} to generate it")
+    return json.loads(path.read_text())
+
+
+def suite_targets(targets: dict, names: list[str]) -> tuple[list[str], list[str]]:
+    """The executable targets that build `names`, and the suites with no target (they run as is)."""
+    found = [targets["tests"].get(n) for n in names]
+    return list(dict.fromkeys(t for t in found if t)), [n for n, t in zip(names, found) if not t]
+
+
+def changed_files(ref: str) -> list[str]:
+    def git(*cmd: str) -> list[str]:
+        out = subprocess.run(["git", *cmd], cwd=ROOT, capture_output=True, text=True)
+        if out.returncode != 0:
+            raise SelectionError(f"git {' '.join(cmd)} failed: {out.stderr.strip()}")
+        return out.stdout.splitlines()
+    return sorted(set(git("diff", "--name-only", ref) + git("diff", "--name-only", "--cached")
+                      + git("diff", "--name-only") + git("ls-files", "--others", "--exclude-standard")))
+
+
+def select_changed(files: list[str], targets: dict, profile_suites: list[str]) -> tuple[list[str], list[str]]:
+    """Suites for a change set and the reasons the selection was broadened to the whole profile.
+
+    A file narrows the selection only when it is a tests/ source of a test executable. Anything
+    else could affect any suite, so it selects the whole profile."""
+    owners: dict[str, list[str]] = {}
+    for target, sources in targets["sources"].items():
+        for src in sources:
+            if src.startswith("tests/"):
+                owners.setdefault(src, []).append(target)
+    by_target: dict[str, list[str]] = {}
+    for test, target in targets["tests"].items():
+        if target:
+            by_target.setdefault(target, []).append(test)
+    affected: list[str] = []
+    reasons = []
+    for f in files:
+        if f in owners:
+            affected += [t for target in owners[f] for t in by_target.get(target, [])]
+        else:
+            reasons.append(f"{f} is not a test source, so any suite may be affected")
+    if reasons:
+        affected += profile_suites
+    return list(dict.fromkeys(affected)), reasons
+
+
+def build_targets(build: Path, config: str | None, targets: list[str]) -> int:
+    jobs = subprocess.run([sys.executable, str(Path(__file__).with_name("jobs.py"))],
+                          capture_output=True, text=True).stdout.strip() or "1"
+    cmd = ["cmake", "--build", str(build), "--target", *targets, "-j", jobs] + (["--config", config] if config else [])
+    print(f"$ {shlex.join(cmd)}", flush=True)
+    return subprocess.run(cmd).returncode
 
 
 def exit_code_for(problems: list[dict]) -> int:
@@ -439,9 +505,23 @@ def cmd_quick(args) -> int:
             raise SelectionError(f"unknown --profile {args.profile}; valid: {', '.join(policy['profiles'])}")
         cache, multi, config = resolve_config(build, args.config)
         inventory = load_inventory(build, config)
-        names = select_suites(inventory, args.suite or [], policy["profiles"][args.profile]["requiredSuites"])
+        targets = load_targets(build)
+        required = policy["profiles"][args.profile]["requiredSuites"]
+        if args.changed:
+            if args.profile == "pr" or args.suite:
+                raise SelectionError("--changed is a local shortcut: not for the pr profile (release evidence) or with --suite")
+            files = changed_files(args.changed)
+            if not files:
+                raise SelectionError(f"no changes against {args.changed}")
+            requested, reasons = select_changed(files, targets, required)
+            for r in reasons:
+                print(f"broadened to profile '{args.profile}': {r}")
+            names = select_suites(inventory, requested, required)
+        else:
+            names = select_suites(inventory, args.suite or [], required)
         if args.case and len(names) != 1:
             raise SelectionError("--case needs exactly one --suite")
+        exe_targets, no_target = suite_targets(targets, names)
     except SelectionError as e:
         print(f"error: {e}", file=sys.stderr)
         return INCOMPLETE
@@ -451,6 +531,8 @@ def cmd_quick(args) -> int:
         mandatory.setdefault(e["suite"], []).append(e["case"])
 
     if args.list:
+        print(f"build targets: {', '.join(exe_targets) or 'none'}"
+              + (f"  (no target for: {', '.join(no_target)})" if no_target else ""))
         for n in names:
             info = inventory[n]
             runner = "qtest" if "qtest" in info["labels"] else "ctest"
@@ -458,6 +540,12 @@ def cmd_quick(args) -> int:
             extra = f"  entry points: {', '.join(mandatory[n])}" if n in mandatory else ""
             print(f"{n:24} {runner:6} {built}{extra}")
         return OK
+
+    if not args.no_build and exe_targets:
+        if build_targets(build, config, exe_targets) != 0:
+            print("error: build failed", file=sys.stderr)
+            return INCOMPLETE
+        inventory = load_inventory(build, config)
 
     run_id = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
     out_dir = build / "verification" / run_id
@@ -546,7 +634,10 @@ def main(argv: list[str] | None = None) -> int:
     quick = sub.choices["quick"]
     quick.add_argument("--suite", action="append", help="CTest suite name instead of the profile's (repeatable)")
     quick.add_argument("--case", help="run only this test function of the one --suite")
-    quick.add_argument("--list", action="store_true", help="list the selected suites and exit")
+    quick.add_argument("--changed", metavar="REF", help="select the suites whose test source changed since REF, "
+                       "or the whole profile for any other change (not for the pr profile)")
+    quick.add_argument("--no-build", action="store_true", help="run what is already built")
+    quick.add_argument("--list", action="store_true", help="list the build targets and selected suites, then exit")
     args = ap.parse_args(argv)
     return cmd_doctor(args) if args.command == "doctor" else cmd_quick(args)
 
