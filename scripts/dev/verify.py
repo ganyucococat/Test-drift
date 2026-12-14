@@ -19,6 +19,10 @@ suites whose test source changed since <ref> (plus staged, unstaged and untracke
 change (src/, headers, CMake, data) selects the whole profile instead. It is refused for the `pr`
 profile, which is release evidence.
 
+-j/--jobs N runs up to N suites at once: the direct QtTest runs first, scheduled like `ctest -j`
+(suites sharing a RESOURCE_LOCK never overlap, PROCESSORS counts against N), then `ctest -j N` for
+the rest. The locks come from the `parallel` classification in tests/verification.json.
+
 Reports go to <build>/verification/<run-id>/: summary.json, junit.xml (ctest's, for the suites
 ctest ran), timings.json, environment.json and one log per suite.
 
@@ -45,6 +49,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,8 +58,9 @@ POLICY = ROOT / "tests" / "verification.json"
 OK, FAILED, INCOMPLETE = 0, 1, 2
 # CTest's default per-test timeout when a test sets no TIMEOUT (DART_TESTING_TIMEOUT).
 CTEST_DEFAULT_TIMEOUT = 1500
-# The properties a direct run reproduces. Any other one would make it differ from ctest's run.
-DIRECT_RUN_PROPERTIES = {"WORKING_DIRECTORY", "ENVIRONMENT", "LABELS", "TIMEOUT"}
+# The properties a direct run reproduces (RESOURCE_LOCK and PROCESSORS through run_scheduled). Any
+# other one would make it differ from ctest's run.
+DIRECT_RUN_PROPERTIES = {"WORKING_DIRECTORY", "ENVIRONMENT", "LABELS", "TIMEOUT", "RESOURCE_LOCK", "PROCESSORS"}
 SUITE_FUNCTIONS = {"initTestCase", "cleanupTestCase"}
 QT_FINISHED = re.compile(r"^\*{9} Finished testing of \S+ \*{9}$", re.M)
 
@@ -84,6 +90,8 @@ def parse_inventory(doc: dict) -> dict[str, dict]:
             "env": props.get("ENVIRONMENT", []),
             "labels": props.get("LABELS", []),
             "timeout": float(props.get("TIMEOUT", CTEST_DEFAULT_TIMEOUT)),
+            "locks": props.get("RESOURCE_LOCK", []),
+            "processors": int(props.get("PROCESSORS", 1)),
             "unhandled": sorted(set(props) - DIRECT_RUN_PROPERTIES),
         }
     return suites
@@ -328,12 +336,41 @@ def run_qtest(name: str, info: dict, case: str | None, out_dir: Path) -> tuple[i
     return code, xml_text, log_path.read_text(errors="replace"), elapsed
 
 
-def run_ctest(build: Path, names: list[str], config: str | None, out_dir: Path) -> tuple[int, dict[str, dict], list[dict]]:
+def run_scheduled(names: list[str], inventory: dict, jobs: int, run_one) -> dict:
+    """run_one(name) for every suite on up to `jobs` threads, the way `ctest -j` schedules: a suite
+    starts, in order, once none of its RESOURCE_LOCKs is held and its PROCESSORS (capped at `jobs`)
+    fit in the free slots. Returns {name: run_one's result}."""
+    pending = list(names)
+    running: dict = {}
+    held: set[str] = set()
+    used = 0
+    results = {}
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        while pending or running:
+            for n in list(pending):
+                locks = set(inventory[n]["locks"])
+                cost = min(inventory[n]["processors"], jobs)
+                if locks & held or used + cost > jobs:
+                    continue
+                pending.remove(n)
+                held |= locks
+                used += cost
+                running[pool.submit(run_one, n)] = (n, locks, cost)
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for fut in done:
+                n, locks, cost = running.pop(fut)
+                held -= locks
+                used -= cost
+                results[n] = fut.result()
+    return results
+
+
+def run_ctest(build: Path, names: list[str], config: str | None, out_dir: Path, jobs: int = 1) -> tuple[int, dict[str, dict], list[dict]]:
     junit = out_dir / "junit.xml"
     log_path = out_dir / "ctest.log"
     regex = "^(" + "|".join(re.escape(n) for n in names) + ")$"
     cmd = ["ctest", "--test-dir", str(build), "--no-tests=error", "--output-on-failure",
-           "--output-junit", str(junit), "-R", regex] + (["-C", config] if config else [])
+           "--output-junit", str(junit), "-R", regex] + (["-C", config] if config else []) + (["-j", str(jobs)] if jobs > 1 else [])
     with open(log_path, "w") as log:
         log.write(f"$ {shlex.join(cmd)}\n")
         log.flush()
@@ -398,7 +435,7 @@ def run_text(cmd: list[str], cwd: Path | None = None) -> str | None:
     return out.stdout.strip() if out.returncode == 0 else None
 
 
-def environment(build: Path, cache: dict, config: str | None, multi: bool) -> dict:
+def environment(build: Path, cache: dict, config: str | None, multi: bool, jobs: int = 1) -> dict:
     compiler = cache.get("CMAKE_CXX_COMPILER")
     version = run_text([compiler, "--version"]) if compiler else None
     return {
@@ -418,7 +455,7 @@ def environment(build: Path, cache: dict, config: str | None, multi: bool) -> di
         "qtDir": cache.get("Qt6_DIR"),
         "ccacheStats": run_text(["ccache", "--show-stats"]),
         "cpuCount": os.cpu_count(),
-        "testWorkers": 1,
+        "testWorkers": jobs,
         "env": {k: os.environ[k] for k in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM") if k in os.environ},
     }
 
@@ -529,6 +566,8 @@ def cmd_quick(args) -> int:
             names = select_suites(inventory, args.suite or [], required)
         if args.case and len(names) != 1:
             raise SelectionError("--case needs exactly one --suite")
+        if args.jobs < 1:
+            raise SelectionError(f"--jobs must be at least 1, not {args.jobs}")
         exe_targets, no_target = suite_targets(targets, names)
     except SelectionError as e:
         print(f"error: {e}", file=sys.stderr)
@@ -561,6 +600,7 @@ def cmd_quick(args) -> int:
     problems: list[dict] = []
     suites: list[dict] = []
     ctest_names = []
+    qtest_names = []
     for n in names:
         info = inventory[n]
         if "qtest" not in info["labels"]:
@@ -577,8 +617,15 @@ def cmd_quick(args) -> int:
             if args.case not in functions:
                 print(f"error: {n} has no test function {args.case}\nvalid functions: {', '.join(functions)}", file=sys.stderr)
                 return INCOMPLETE
+        qtest_names.append(n)
+
+    def run_one(n: str):
         print(f"--- {n}", flush=True)
-        code, xml_text, txt, elapsed = run_qtest(n, info, args.case, out_dir)
+        return run_qtest(n, inventory[n], args.case, out_dir)
+
+    runs = run_scheduled(qtest_names, inventory, args.jobs, run_one)
+    for n in qtest_names:
+        code, xml_text, txt, elapsed = runs[n]
         results, found = reconcile_qtest(n, code, xml_text, txt, policy["unsupported"].get(plat, []),
                                          mandatory.get(n, []), args.case)
         problems += found
@@ -590,7 +637,7 @@ def cmd_quick(args) -> int:
             if n in mandatory and not args.case:
                 problems.append(problem("missing-entry-point", n, "suite is not labelled qtest, so its entry points cannot be checked"))
         print(f"--- ctest: {', '.join(ctest_names)}", flush=True)
-        code, statuses, found = run_ctest(build, ctest_names, config, out_dir)
+        code, statuses, found = run_ctest(build, ctest_names, config, out_dir, args.jobs)
         problems += found
         for n in ctest_names:
             st = statuses.get(n, {})
@@ -621,7 +668,7 @@ def cmd_quick(args) -> int:
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (out_dir / "timings.json").write_text(json.dumps(timings, indent=2) + "\n")
-    (out_dir / "environment.json").write_text(json.dumps(environment(build, cache, config, multi), indent=2) + "\n")
+    (out_dir / "environment.json").write_text(json.dumps(environment(build, cache, config, multi, args.jobs), indent=2) + "\n")
 
     for p in problems:
         print(f"{p['severity'].upper():10} {p['kind']:26} {p['suite'] or ''}{'::' + p['case'] if p['case'] else ''}: {p['detail']}")
@@ -1011,6 +1058,8 @@ def main(argv: list[str] | None = None) -> int:
                        "or the whole profile for any other change (not for the pr profile)")
     quick.add_argument("--no-build", action="store_true", help="run what is already built")
     quick.add_argument("--list", action="store_true", help="list the build targets and selected suites, then exit")
+    quick.add_argument("-j", "--jobs", type=int, default=1, metavar="N",
+                       help="run up to N suites at once, honouring their CTest RESOURCE_LOCK and PROCESSORS (default: 1)")
     schemas = sub.add_parser("schemas", help="validate the shipped data files before any build")
     schemas.add_argument("--verbose", action="store_true", help="list every warning, not only the counts")
     qml = sub.add_parser("qml", help="smoke-load the editor and load every preview fixture under the QML check")

@@ -7,6 +7,8 @@ import io
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -177,6 +179,77 @@ class Selection(unittest.TestCase):
             code = verify.main(["quick", "--build-dir", "/nonexistent", "--suite", "Nope"])
         self.assertEqual(code, verify.INCOMPLETE)
         self.assertIn("valid suites: Json, Playback, Translations", err.getvalue())
+
+
+class Scheduler(unittest.TestCase):
+    @staticmethod
+    def inventory(spec: dict[str, tuple[list[str], int]]) -> dict:
+        return {n: {"locks": locks, "processors": procs} for n, (locks, procs) in spec.items()}
+
+    def run_tracked(self, inv: dict, jobs: int, hold=None) -> tuple[dict, list[set[str]]]:
+        """Runs every suite, recording the set of suites active whenever one starts."""
+        active: set[str] = set()
+        snapshots: list[set[str]] = []
+        guard = threading.Lock()
+
+        def run_one(n):
+            with guard:
+                active.add(n)
+                snapshots.append(set(active))
+            try:
+                (hold or (lambda _: time.sleep(0.02)))(n)
+            finally:
+                with guard:
+                    active.discard(n)
+            return f"ran {n}"
+
+        return verify.run_scheduled(list(inv), inv, jobs, run_one), snapshots
+
+    def test_parses_lock_and_processor_properties(self):
+        inv = verify.parse_inventory({"tests": [{"name": "Engine", "command": ["tst_engine"], "properties": [
+            {"name": "RESOURCE_LOCK", "value": ["gpu", "drift_profile"]}, {"name": "PROCESSORS", "value": 2},
+            {"name": "LABELS", "value": ["qtest"]}]}]})
+        self.assertEqual(inv["Engine"]["locks"], ["gpu", "drift_profile"])
+        self.assertEqual(inv["Engine"]["processors"], 2)
+        self.assertEqual(inv["Engine"]["unhandled"], [])
+
+    def test_unlocked_suites_overlap(self):
+        # Both must be inside run_one at once to pass the barrier.
+        barrier = threading.Barrier(2, timeout=5)
+        results, _ = self.run_tracked(self.inventory({"A": ([], 1), "B": ([], 1)}), 2, lambda _: barrier.wait())
+        self.assertEqual(results, {"A": "ran A", "B": "ran B"})
+
+    def test_shared_lock_never_overlaps(self):
+        inv = self.inventory({"Gl1": (["gpu"], 1), "Gl2": (["gpu"], 1), "Gl3": (["gpu", "drift_profile"], 1),
+                              "Pure": ([], 1), "Prof": (["drift_profile"], 1)})
+        results, snapshots = self.run_tracked(inv, 4)
+        self.assertEqual(set(results), set(inv))
+        for snap in snapshots:
+            self.assertLessEqual(len(snap & {"Gl1", "Gl2", "Gl3"}), 1, snap)
+            self.assertLessEqual(len(snap & {"Gl3", "Prof"}), 1, snap)
+
+    def test_processors_count_against_jobs(self):
+        inv = self.inventory({"Enc1": ([], 2), "Enc2": ([], 2), "Pure": ([], 1)})
+        _, snapshots = self.run_tracked(inv, 3)
+        for snap in snapshots:
+            self.assertLessEqual(sum(inv[n]["processors"] for n in snap), 3, snap)
+
+    def test_processors_above_jobs_still_run(self):
+        results, snapshots = self.run_tracked(self.inventory({"Big": ([], 4), "Small": ([], 1)}), 2)
+        self.assertEqual(set(results), {"Big", "Small"})
+        self.assertNotIn({"Big", "Small"}, snapshots)
+
+    def test_one_job_is_serial_and_ordered(self):
+        inv = self.inventory({"C": ([], 1), "A": (["x"], 1), "B": ([], 2)})
+        results, snapshots = self.run_tracked(inv, 1)
+        self.assertEqual([s for s in snapshots], [{"C"}, {"A"}, {"B"}])
+        self.assertEqual(set(results), {"A", "B", "C"})
+
+    def test_failure_propagates(self):
+        def boom(n):
+            raise RuntimeError(f"{n} broke")
+        with self.assertRaisesRegex(RuntimeError, "A broke"):
+            verify.run_scheduled(["A"], self.inventory({"A": ([], 1)}), 2, boom)
 
 
 class ChangedSelection(unittest.TestCase):

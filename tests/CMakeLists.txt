@@ -785,6 +785,91 @@ foreach(_i RANGE ${_last})
     list(APPEND _drift_quick_names "${_suite}")
 endforeach()
 
+# Parallel CTest. verification.json "parallel" classifies what each suite shares with other
+# processes, and the classes become CTest properties, so `ctest -j` and `verify.py quick --jobs`
+# keep conflicting suites apart:
+#   profile  RESOURCE_LOCK drift_profile where the environment below cannot isolate Qt's app data
+#   gpu      RESOURCE_LOCK gpu: one suite drives the GL driver at a time
+#   port     RESOURCE_LOCK port_<n> for each fixed port listed in "ports"
+#   encoder  PROCESSORS 2: the ffmpeg CLI and libx264 start a thread per core
+#   pure     nothing
+# A suite without an entry is unreviewed and takes the drift_profile lock on every platform.
+#
+# Every suite also runs with its own temp directory, and on non-Apple Unix its own HOME and XDG_*
+# directories, under <build>/test-home/<suite>. QStandardPaths' test mode keeps its stores in
+# $HOME/.qttest and ignores XDG; QSettings and the normal locations follow XDG. A suite never runs
+# concurrently with itself, so a per-suite directory is unique per invocation. Windows keeps
+# settings in the registry and known folders and macOS in CFPreferences, neither of which these
+# variables move, so profile suites stay locked there. XDG_RUNTIME_DIR is left alone: it holds the
+# Wayland and PulseAudio sockets, and Qt rejects a runtime directory that is not 0700.
+if(UNIX AND NOT APPLE)
+    set(_drift_env_isolates_profile TRUE)
+else()
+    set(_drift_env_isolates_profile FALSE)
+endif()
+string(JSON _drift_parallel GET "${_drift_policy_json}" parallel)
+get_directory_property(_drift_parallel_tests TESTS)
+set(_drift_unreviewed "")
+foreach(_test IN LISTS _drift_parallel_tests)
+    set(_home "${CMAKE_BINARY_DIR}/test-home/${_test}")
+    set(_env "TMPDIR=${_home}/tmp")
+    set(_dirs tmp)
+    if(WIN32)
+        list(APPEND _env "TMP=${_home}/tmp" "TEMP=${_home}/tmp")
+    elseif(NOT APPLE)
+        list(APPEND _env "HOME=${_home}/home" "XDG_CONFIG_HOME=${_home}/config" "XDG_DATA_HOME=${_home}/data"
+             "XDG_CACHE_HOME=${_home}/cache" "XDG_STATE_HOME=${_home}/state")
+        list(APPEND _dirs home config data cache state)
+    endif()
+    foreach(_d IN LISTS _dirs)
+        file(MAKE_DIRECTORY "${_home}/${_d}")
+    endforeach()
+    set_property(TEST ${_test} APPEND PROPERTY ENVIRONMENT ${_env})
+
+    string(JSON _entry ERROR_VARIABLE _missing GET "${_drift_parallel}" "${_test}")
+    if(_missing)
+        list(APPEND _drift_unreviewed ${_test})
+        set_property(TEST ${_test} PROPERTY RESOURCE_LOCK drift_profile)
+        continue()
+    endif()
+    string(JSON _classes GET "${_entry}" isolation)
+    string(JSON _class_count LENGTH "${_classes}")
+    if(_class_count EQUAL 0)
+        message(FATAL_ERROR "verification.json parallel.${_test}.isolation is empty; use [\"pure\"]")
+    endif()
+    set(_locks "")
+    math(EXPR _class_last "${_class_count} - 1")
+    foreach(_i RANGE ${_class_last})
+        string(JSON _class GET "${_classes}" ${_i})
+        if(_class STREQUAL "profile")
+            if(NOT _drift_env_isolates_profile)
+                list(APPEND _locks drift_profile)
+            endif()
+        elseif(_class STREQUAL "gpu")
+            list(APPEND _locks gpu)
+        elseif(_class STREQUAL "port")
+            string(JSON _ports GET "${_entry}" ports)
+            string(JSON _port_count LENGTH "${_ports}")
+            math(EXPR _port_last "${_port_count} - 1")
+            foreach(_p RANGE ${_port_last})
+                string(JSON _port GET "${_ports}" ${_p})
+                list(APPEND _locks "port_${_port}")
+            endforeach()
+        elseif(_class STREQUAL "encoder")
+            set_property(TEST ${_test} PROPERTY PROCESSORS 2)
+        elseif(NOT _class STREQUAL "pure")
+            message(FATAL_ERROR "verification.json parallel.${_test}: unknown isolation class '${_class}' "
+                                "(valid: pure, profile, gpu, port, encoder)")
+        endif()
+    endforeach()
+    if(_locks)
+        set_property(TEST ${_test} PROPERTY RESOURCE_LOCK ${_locks})
+    endif()
+endforeach()
+if(_drift_unreviewed)
+    message(STATUS "Tests without a verification.json parallel entry (locked as drift_profile): ${_drift_unreviewed}")
+endif()
+
 # CTest name -> executable target, or null for tests that run something else (Translations' cmake -P,
 # qmltestrunner's imported target).
 set(_drift_test_map "")
