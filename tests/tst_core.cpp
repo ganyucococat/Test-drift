@@ -1,13 +1,9 @@
 #include <QtTest>
 
-#include "core/project/ProjectJson.h"
-#include "core/project/sources/SourcesJson.h"
-#include "core/text/TextJson.h"
 #include "core/animation/ClipAnimation.h"
 #include "core/project/media/ImageSequence.h"
 #include "core/animation/Keyframe.h"
 #include "core/project/Project.h"
-#include "core/project/SaveFileJson.h"
 #include "core/project/clip/Stabilize.h"
 #include "core/project/Transcript.h"
 #include "core/edit/commands/ProjectCommands.h"
@@ -903,57 +899,6 @@ void CoreTest::easingAndFadeShapeJsonUnchanged()
 
 // Keyframe tracks are written through Glaze; these are the bytes the hand-written writer produced,
 // and the legacy track-wide interpolation is rewritten into per-key tangents by its slice.
-void CoreTest::keyframeTrackJsonUnchanged()
-{
-    const auto compact = [](const QJsonObject &object) {
-        return QJsonDocument(object).toJson(QJsonDocument::Compact);
-    };
-
-    drift::KeyframeTrack<double> track;
-    track.setKeyframe(0, 0.5);
-    track.setKeyframe(2'000'000, 1.5);
-    track.setKeyframe(4'000'000, 3.0);
-    drift::Keyframe<double> shaped;
-    shaped.value = 2.0;
-    shaped.inDx = -100.0;
-    shaped.outDy = 0.25;
-    shaped.corner = true;
-    track.setKeyframe(1'000'000, shaped);
-    track.setSegmentEasing(2'000'000, drift::findBuiltinEasingPreset(QStringLiteral("bounceOut"))->spec);
-    track.setEasing(4'000'000, drift::Interpolation::Hold);
-    QCOMPARE(compact(drift::keyframesToJson(track)),
-             QByteArray(R"({"keyframes":[{"timeUs":0,"value":0.5},)"
-                        R"({"corner":true,"inDx":-100,"inDy":0,"outDx":0,"outDy":0.25,"timeUs":1000000,"value":2},)"
-                        R"({"fn":"bounceOut","fnAmp":1,"fnPeriod":0.3,"timeUs":2000000,"value":1.5},)"
-                        R"({"hold":true,"timeUs":4000000,"value":3}]})"));
-    const drift::KeyframeTrack<double> back = drift::keyframesFromJson(drift::keyframesToJson(track)).value();
-    QCOMPARE(back.keyframes(), track.keyframes());
-    QVERIFY(back.enabled());
-
-    track.setEnabled(false);
-    QVERIFY(drift::keyframesToJson(track).value(QStringLiteral("enabled")) == false);
-    QVERIFY(!drift::keyframesFromJson(drift::keyframesToJson(track)).value().enabled());
-    QCOMPARE(compact(drift::keyframesToJson({})), QByteArray(R"({"keyframes":[]})"));
-
-    // E1: a legacy track-wide "ease" becomes flat tangents at a third of each gap, and the slice
-    // leaves a v48 track alone.
-    QJsonObject legacy{{QStringLiteral("interpolation"), QStringLiteral("ease")},
-                       {QStringLiteral("keyframes"),
-                        QJsonArray{QJsonObject{{QStringLiteral("timeUs"), 0}, {QStringLiteral("value"), 0.0}},
-                                   QJsonObject{{QStringLiteral("timeUs"), 3000000}, {QStringLiteral("value"), 1.0}}}}};
-    drift::json::Generic slice = drift::json::toGeneric(legacy);
-    drift::migrateKeyframesJson(slice);
-    QVERIFY(!drift::json::toQJson(slice).toObject().contains(QStringLiteral("interpolation")));
-    const QByteArray once = drift::json::writeGeneric(slice);
-    drift::migrateKeyframesJson(slice);
-    QCOMPARE(drift::json::writeGeneric(slice), once);
-    const drift::KeyframeTrack<double> eased = drift::keyframesFromJson(legacy).value();
-    QCOMPARE(eased.keyframes().value(0).outDx, 1000000.0);
-    QCOMPARE(eased.keyframes().value(3000000).inDx, -1000000.0);
-    legacy.insert(QStringLiteral("interpolation"), QStringLiteral("hold"));
-    QVERIFY(drift::keyframesFromJson(legacy).value().keyframes().value(0).hold);
-}
-
 void CoreTest::clipAnimationSerializationAndSample()
 {
     drift::Project project;

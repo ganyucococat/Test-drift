@@ -1,7 +1,5 @@
 #include <QtTest>
 
-#include "core/tracking/TrackingJson.h"
-#include "core/text/TextJson.h"
 #include "core/project/media/SourceFrameFit.h"
 #include "core/project/ProjectDiff.h"
 #include "core/project/Project.h"

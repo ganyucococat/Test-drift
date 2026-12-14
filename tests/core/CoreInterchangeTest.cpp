@@ -1,8 +1,5 @@
 #include <QtTest>
 
-#include "core/project/ProjectJson.h"
-#include "core/tracking/TrackingJson.h"
-#include "core/text/TextJson.h"
 #include "core/project/Project.h"
 #include "core/interchange/KdenliveReader.h"
 #include "core/interchange/ResolveReader.h"

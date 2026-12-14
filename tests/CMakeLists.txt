@@ -43,8 +43,10 @@ qt_add_executable(tst_core
     core/CoreTestSupport.h
     core/CoreEditTest.cpp
     core/CoreInterchangeTest.cpp
+    core/CoreProjectJsonTest.cpp
     core/CoreProjectTest.cpp
     core/CoreSubtitleTest.cpp
+    core/CoreTextJsonTest.cpp
     core/CoreTextTest.cpp
 )
 target_include_directories(tst_core PRIVATE ../src)

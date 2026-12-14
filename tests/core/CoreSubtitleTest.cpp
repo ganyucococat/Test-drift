@@ -1,6 +1,5 @@
 #include <QtTest>
 
-#include "core/text/TextJson.h"
 #include "core/project/Project.h"
 #include "core/text/CaptionEmphasis.h"
 #include "core/text/CaptionPages.h"
