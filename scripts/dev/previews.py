@@ -59,8 +59,11 @@ def discover() -> tuple[dict[str, Path], list[str]]:
 
 
 def isolated(fixture: Path | None) -> bool:
-    # Mock-data fixtures put clips on the one project of the process; DemoPhone drives the phone shell.
-    return fixture is not None and (fixture.stem == "DemoPhone_Preview" or "PreviewMockData" in fixture.read_text())
+    # Mock-data and Demo* fixtures put clips on the one project of the process; DemoPhone drives the phone shell.
+    if fixture is None:
+        return False
+    text = fixture.read_text()
+    return fixture.stem == "DemoPhone_Preview" or "PreviewMockData" in text or "importUrlsAsync" in text
 
 
 def batches(items: list[str], fixtures: dict[str, Path], size: int) -> list[list[str]]:
