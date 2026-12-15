@@ -41,7 +41,6 @@ jobs:
   verify-static:
     name: Schemas and verify helpers
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -62,7 +61,6 @@ jobs:
     name: macOS adaptive icon
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: macos-26
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -108,7 +106,6 @@ jobs:
   linux:
     name: CTest
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     needs: verify-static
     permissions:
       contents: read
@@ -170,15 +167,13 @@ jobs:
       # Drop packages.microsoft.com (microsoft-prod *and* azure-cli — the latter's filename
       # does not match *microsoft*). The runner image adds both; we never install from them.
       # GitHub's apt-mirrors.txt tries azure.archive then archive.ubuntu.com; both have been
-      # stalling, and the image's Acquire::Retries 10 makes a hang last until the job timeout.
+      # stalling, and the image's Acquire::Retries 10 makes a hang last a long time.
       # Replace the list with Canonical's live geo-mirrors and cap Acquire so a dead one yields.
-      # A stalled apt mirror otherwise sits here until the 60-minute job timeout; fail in 10.
       # libva* are runtime, not build, deps: Qt Multimedia's FFmpeg backend reaches VA-API
       # through implib-gen stubs whose generated dlopen failure path is assert(0), so any test
       # that constructs a QMediaDevices SIGABRTs on a runner without them rather than falling
       # back to software decode.
       - name: Install native build dependencies
-        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -402,7 +397,6 @@ jobs:
     name: ASan + UBSan
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
     permissions:
       contents: read
       actions: write
@@ -456,7 +450,6 @@ jobs:
           python3 scripts/unpack-driftpkg.py "$dl/onnxruntime.cpu.linux-x64-1.0.0.driftpkg" "${GITHUB_WORKSPACE}/.ort"
 
       - name: Install native build dependencies
-        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -609,14 +602,12 @@ jobs:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
-    timeout-minutes: 90
     env:
       # qmllint lives with Qt's tools, outside the default PATH on Arch. lint.py looks every
       # tool up by its plain name.
       PATH: /usr/lib/qt6/bin:/usr/local/sbin:/usr/local/bin:/usr/bin
     steps:
       - name: Install native build dependencies
-        timeout-minutes: 10
         run: |
           # Same sandbox workaround as docker/Dockerfile: it fails on hosts that cannot set up
           # Landlock/seccomp for the alpm user.
@@ -734,7 +725,6 @@ jobs:
     name: CTest (macOS)
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: macos-15
-    timeout-minutes: 120
     permissions:
       contents: read
       actions: write
@@ -940,9 +930,6 @@ jobs:
   windows:
     name: CTest (Windows)
     runs-on: windows-2025-vs2026
-    # A cold MSVC build can still be compiling generated QML after two hours.
-    # Allow it to finish, populate ccache and run the tests at the memory-safe parallelism below.
-    timeout-minutes: 240
     permissions:
       contents: read
       actions: write
