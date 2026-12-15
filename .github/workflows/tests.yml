@@ -9,10 +9,10 @@ name: Tests
 # can be reliably invisible on Linux and reliably fatal on macOS or under MSVC.
 on:
   push:
-    # release.yml calls this workflow via workflow_call on v*.*.* tags; ignoring those tags here
-    # prevents running the entire suite twice on every release tag.
-    tags-ignore:
-      - "v*.*.*"
+    # Branches only: release.yml calls this workflow via workflow_call on v*.*.* tags, so ignoring
+    # tag pushes here prevents running the entire suite twice on every release tag.
+    branches:
+      - "**"
   pull_request:
   # release.yml runs the whole suite on the tag before anything is published.
   workflow_call:

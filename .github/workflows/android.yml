@@ -5,8 +5,8 @@ name: Android
 # release.yml).
 on:
   push:
-    tags-ignore:
-      - "v*.*.*"
+    branches:
+      - "**"
     paths-ignore:
       - '**.md'
       - 'docs/**'
