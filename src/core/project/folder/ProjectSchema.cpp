@@ -408,7 +408,13 @@ QJsonObject glazeSchema()
     const auto written = glz::write_json_schema<T>();
     if (!written)
         return {};
-    return QJsonDocument::fromJson(QByteArray::fromStdString(*written)).object();
+    // Clang names the $defs of glaze's custom fields after their lambdas, including the header's
+    // absolute path ("lambda at _home_me_drift_src_core_project_ProjectJson.h:321:24"). Keep only
+    // the file name so the schemas written into a project don't depend on the build checkout.
+    static const QRegularExpression lambdaPath(QStringLiteral("lambda at [^)]*?([A-Za-z0-9]+\\.h:\\d+:\\d+)"));
+    QString text = QString::fromStdString(*written);
+    text.replace(lambdaPath, QStringLiteral("lambda at \\1"));
+    return QJsonDocument::fromJson(text.toUtf8()).object();
 }
 
 QJsonObject resolved(const QJsonObject &root, QJsonObject prop)
