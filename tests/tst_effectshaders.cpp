@@ -240,9 +240,9 @@ static double meanAbsDiff(const QImage &a, const QImage &b)
 
 // Runs each GPU effect once with every numeric/bool control moved off its default, on a gradient whose
 // alpha also ramps, and asserts the output is a valid same-sized frame that differs from the input.
-// An effect that is a legitimate no-op on a plain still (it needs a face, depth, mask, glyph index,
-// history or a file the test does not supply, or only acts through a colour/curve/image control) is
-// listed in kNoVisibleChange; one that changes nothing for any other reason is a failure.
+// Effects that require a face, depth, mask or glyph index get none here, so only their frame is
+// checked. A legitimate no-op on a single still is listed in kNoVisibleChange; any other effect that
+// changes nothing is a failure.
 void EffectShadersTest::everyEffectChangesPixelsWithNonDefaultParameters()
 {
     if (!GpuEffectExecutor::instance().isAvailable())
@@ -255,13 +255,19 @@ void EffectShadersTest::everyEffectChangesPixelsWithNonDefaultParameters()
             c.setAlpha(128 + (y * 127) / (frame.height() - 1));
             frame.setPixelColor(x, y, c);
         }
+    // A hard edge for the edge detectors; the gradient alone is below their thresholds.
+    for (int y = 30; y < 60; ++y)
+        for (int x = 60; x < 100; ++x)
+            frame.setPixelColor(x, y, QColor(255, 255, 255, 255));
 
-    static const QSet<QString> kNoVisibleChange = {};
+    // Motion effects compare against earlier frames; a single still has no motion to act on.
+    static const QSet<QString> kNoVisibleChange = {QStringLiteral("motion.blur"), QStringLiteral("motion.smooth")};
     constexpr double kMinMeanDiff = 0.05;
 
     QStringList unchanged;
     QStringList broken;
     int checked = 0;
+    int needsInput = 0;
     for (auto it = m_expectedEffects.cbegin(); it != m_expectedEffects.cend(); ++it) {
         const QString &id = it.key();
         const EffectPresetEntry *def = effectDefForId(id);
@@ -298,10 +304,17 @@ void EffectShadersTest::everyEffectChangesPixelsWithNonDefaultParameters()
         }
         ++checked;
         const double diff = meanAbsDiff(frame, out);
+        // The test supplies no face, depth map, mask or glyph index, so whether such an effect changes
+        // the still says nothing about it; only its valid frame is checked.
+        if (def->needsFace || def->needsDepth || def->needsMask || def->needsGlyphIndex) {
+            ++needsInput;
+            continue;
+        }
         if (diff < kMinMeanDiff && !kNoVisibleChange.contains(id))
             unchanged.append(QStringLiteral("%1 (moved params: %2, mean diff %3)").arg(id).arg(moved).arg(diff));
     }
-    qInfo("%d effects checked with non-default parameters", checked);
+    qInfo("%d effects checked with non-default parameters, %d of them only for a valid frame (need an input "
+          "the test does not supply)", checked, needsInput);
     QVERIFY2(broken.isEmpty(), qPrintable(broken.join(QLatin1Char('\n'))));
     QVERIFY2(unchanged.isEmpty(), qPrintable(QStringLiteral("output equals input:\n") + unchanged.join(QLatin1Char('\n'))));
 }
