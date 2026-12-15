@@ -543,7 +543,7 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/.deps/ffmpeg/lib:${LD_LIBRARY_PATH:-}"
           QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1280x1024x24" \
-            ctest --preset ${{ matrix.preset }} --output-log ctest.log \
+            ctest --preset ${{ matrix.preset }} -j "$(nproc)" --output-log ctest.log \
             --test-output-size-passed 2000000 --test-output-size-failed 20000000
 
       # The test preset runs LSan with print_suppressions=1; this totals the "Suppressions used"

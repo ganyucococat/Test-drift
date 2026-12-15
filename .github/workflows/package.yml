@@ -509,7 +509,7 @@ jobs:
           export PATH="${GITHUB_WORKSPACE}/.deps/ffmpeg/bin:${PATH}"
           test -x "${GITHUB_WORKSPACE}/.deps/ffmpeg/bin/ffmpeg"
           # Passing suites keep their output so the SKIP lines reach the junit report.
-          QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1280x1024x24" ctest --test-dir build --output-on-failure --output-log ctest.log \
+          QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1280x1024x24" ctest --test-dir build -j "$(nproc)" --output-on-failure --output-log ctest.log \
             --output-junit ctest-junit.xml --test-output-size-passed 20000000 --test-output-size-failed 20000000
 
       - name: Summarize test failures
@@ -959,7 +959,7 @@ jobs:
         run: |
           $env:PATH = "${{ github.workspace }}\.deps\ffmpeg\bin;${{ env.QT_ROOT_DIR }}\bin;$env:PATH"
           # Passing suites keep their output so the SKIP lines reach the junit report.
-          ctest --test-dir build --output-on-failure --output-log ctest.log `
+          ctest --test-dir build -j $env:NUMBER_OF_PROCESSORS --output-on-failure --output-log ctest.log `
             --output-junit ctest-junit.xml --test-output-size-passed 20000000 --test-output-size-failed 20000000
 
       - name: Summarize test failures
@@ -1396,7 +1396,7 @@ jobs:
             export DYLD_LIBRARY_PATH="${GITHUB_WORKSPACE}/.deps/ffmpeg/lib"
             export PATH="${GITHUB_WORKSPACE}/.deps/ffmpeg/bin:${PATH}"
           fi
-          ctest --test-dir build-macos --output-on-failure --output-log ctest.log \
+          ctest --test-dir build-macos -j "$(sysctl -n hw.ncpu)" --output-on-failure --output-log ctest.log \
             --output-junit ctest-junit.xml --test-output-size-passed 20000000 --test-output-size-failed 20000000
 
       - name: Summarize test failures
