@@ -304,8 +304,12 @@ jobs:
 
       # Every suite the pr profile requires must be registered and built; ctest alone would
       # run whatever exists and stay green when one is missing.
+      # The pinned FFmpeg's RPATH is a broken relative "-Wl:../lib", so its CLI only starts with
+      # the lib dir on LD_LIBRARY_PATH (see the Test step).
       - name: Check verification profile registrations
-        run: python3 scripts/dev/verify.py doctor --build-dir build --profile pr
+        run: |
+          export LD_LIBRARY_PATH="${GITHUB_WORKSPACE}/.deps/ffmpeg/lib:${LD_LIBRARY_PATH:-}"
+          python3 scripts/dev/verify.py doctor --build-dir build --profile pr
 
       # Deliberately not QT_QPA_PLATFORM=offscreen: that plugin cannot create an OpenGL context
       # on a runner with no /dev/dri, so every compositor test would render a null QImage and
