@@ -91,6 +91,8 @@ private slots:
     void initTestCase();
     void everyEffectCompilesAndRuns();
     void everyTransitionCompilesAndRuns();
+    void everyEffectChangesPixelsWithNonDefaultParameters();
+    void colorEffectKeepsChannelOrderAndAlpha();
     void paddingEffectDrawsPastTheClipFrame();
     void textEffectsAskForTheGlyphIndex();
 
@@ -219,6 +221,119 @@ void EffectShadersTest::everyTransitionCompilesAndRuns()
           static_cast<long long>(m_expectedTransitions.size()));
     QVERIFY2(broken.isEmpty(), qPrintable(broken.join(QLatin1Char('\n'))));
     QCOMPARE(executed, QSet<QString>(m_expectedTransitions.keyBegin(), m_expectedTransitions.keyEnd()));
+}
+
+// Mean absolute difference over all four RGBA channels, 0..255.
+static double meanAbsDiff(const QImage &a, const QImage &b)
+{
+    const QImage x = a.convertToFormat(QImage::Format_RGBA8888);
+    const QImage y = b.convertToFormat(QImage::Format_RGBA8888);
+    qint64 sum = 0;
+    for (int row = 0; row < x.height(); ++row) {
+        const uchar *p = x.constScanLine(row);
+        const uchar *q = y.constScanLine(row);
+        for (int i = 0; i < x.width() * 4; ++i)
+            sum += qAbs(int(p[i]) - int(q[i]));
+    }
+    return double(sum) / (double(x.width()) * x.height() * 4.0);
+}
+
+// Runs each GPU effect once with every numeric/bool control moved off its default, on a gradient whose
+// alpha also ramps, and asserts the output is a valid same-sized frame that differs from the input.
+// An effect that is a legitimate no-op on a plain still (it needs a face, depth, mask, glyph index,
+// history or a file the test does not supply, or only acts through a colour/curve/image control) is
+// listed in kNoVisibleChange; one that changes nothing for any other reason is a failure.
+void EffectShadersTest::everyEffectChangesPixelsWithNonDefaultParameters()
+{
+    if (!GpuEffectExecutor::instance().isAvailable())
+        QSKIP("OpenGL offscreen context unavailable");
+
+    QImage frame = testFrame();
+    for (int y = 0; y < frame.height(); ++y)
+        for (int x = 0; x < frame.width(); ++x) {
+            QColor c = frame.pixelColor(x, y);
+            c.setAlpha(128 + (y * 127) / (frame.height() - 1));
+            frame.setPixelColor(x, y, c);
+        }
+
+    static const QSet<QString> kNoVisibleChange = {};
+    constexpr double kMinMeanDiff = 0.05;
+
+    QStringList unchanged;
+    QStringList broken;
+    int checked = 0;
+    for (auto it = m_expectedEffects.cbegin(); it != m_expectedEffects.cend(); ++it) {
+        const QString &id = it.key();
+        const EffectPresetEntry *def = effectDefForId(id);
+        if (!def) {
+            broken.append(id + QLatin1String(": not in the effect catalog"));
+            continue;
+        }
+        drift::Effect effect;
+        effect.catalogId = id;
+        bool moved = false;
+        for (const drift::EffectParamSpec &spec : def->meta.parameters) {
+            using T = drift::EffectParamType;
+            if (spec.type == T::Float || spec.type == T::Int || spec.type == T::Seed || spec.type == T::Enum) {
+                if (spec.max <= spec.min)
+                    continue;
+                const double range = spec.max - spec.min;
+                double value = spec.min + range * 0.75;
+                if (qAbs(value - spec.defaultValue) < range * 0.1)
+                    value = spec.min + range * 0.25;
+                if (spec.type == T::Int || spec.type == T::Enum)
+                    value = qRound(value);
+                effect.parameters.insert(spec.key, value);
+                moved = true;
+            } else if (spec.type == T::Bool) {
+                effect.parameters.insert(spec.key, !(spec.defaultValue != 0.0));
+                moved = true;
+            }
+        }
+        const QImage out = EffectProcessor::applyEffects(frame, {effect}, drift::TimeUs(750'000));
+        if (out.isNull() || out.size() != frame.size()) {
+            broken.append(id + QStringLiteral(": invalid frame ") + QString::number(out.width()) + QLatin1Char('x')
+                          + QString::number(out.height()));
+            continue;
+        }
+        ++checked;
+        const double diff = meanAbsDiff(frame, out);
+        if (diff < kMinMeanDiff && !kNoVisibleChange.contains(id))
+            unchanged.append(QStringLiteral("%1 (moved params: %2, mean diff %3)").arg(id).arg(moved).arg(diff));
+    }
+    qInfo("%d effects checked with non-default parameters", checked);
+    QVERIFY2(broken.isEmpty(), qPrintable(broken.join(QLatin1Char('\n'))));
+    QVERIFY2(unchanged.isEmpty(), qPrintable(QStringLiteral("output equals input:\n") + unchanged.join(QLatin1Char('\n'))));
+}
+
+// Known pixels through a per-channel colour effect: red must stay red (RGBA, not BGRA) and alpha must
+// survive. Exact output only for an effect at identity; the GPU path is allowed a 2-level tolerance.
+void EffectShadersTest::colorEffectKeepsChannelOrderAndAlpha()
+{
+    if (!GpuEffectExecutor::instance().isAvailable())
+        QSKIP("OpenGL offscreen context unavailable");
+    if (!effectDefForId(QStringLiteral("adjust.brightness")))
+        QSKIP("adjust.brightness not in the catalog");
+
+    QImage frame(8, 4, QImage::Format_RGBA8888);
+    frame.fill(QColor(200, 0, 0, 255));
+    for (int x = 0; x < frame.width(); ++x) {
+        frame.setPixelColor(x, 1, QColor(0, 200, 0, 255));
+        frame.setPixelColor(x, 2, QColor(0, 0, 200, 255));
+        frame.setPixelColor(x, 3, QColor(100, 100, 100, 128));
+    }
+    drift::Effect effect;
+    effect.catalogId = QStringLiteral("adjust.brightness");
+    const QImage out = EffectProcessor::applyEffects(frame, {effect}, 0).convertToFormat(QImage::Format_RGBA8888);
+    QCOMPARE(out.size(), frame.size());
+    for (int row = 0; row < 4; ++row) {
+        const QColor expected = frame.pixelColor(2, row);
+        const QColor got = out.pixelColor(2, row);
+        QVERIFY2(qAbs(got.red() - expected.red()) <= 2 && qAbs(got.green() - expected.green()) <= 2
+                     && qAbs(got.blue() - expected.blue()) <= 2 && qAbs(got.alpha() - expected.alpha()) <= 2,
+                 qPrintable(QStringLiteral("row %1: expected %2 got %3")
+                                .arg(row).arg(expected.name(QColor::HexArgb), got.name(QColor::HexArgb))));
+    }
 }
 
 // A "padding" effect paints everything outside the clip's own frame red. The clip is a 32 px square in

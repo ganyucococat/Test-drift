@@ -545,6 +545,8 @@ private slots:
     void exporterEmbedsChaptersWhenEnabled();
     void exporterProducesAnimatedGif();
     void exporterSupportsNtscFrameRates();
+    void exporterSyntheticReferenceHasKnownGeometryDurationAndAudio();
+    void compositorBlendsKnownAlphaLayers();
     void exporterFrameRateAddsRealDetailToSlowedClips();
     void mixerHasNoBlockBoundaryDropout();
     void mixerDoesNotLeakPastClipEnd();
@@ -16367,6 +16369,119 @@ void EngineTest::exporterSupportsNtscFrameRates()
     QVERIFY2(std::abs(av_q2d(rate) - expected) < 0.01,
              qPrintable(QStringLiteral("got %1, expected %2").arg(av_q2d(rate)).arg(expected)));
     QVERIFY2(std::llabs(frames - 30) <= 1, qPrintable(QStringLiteral("got %1 frames").arg(frames)));
+}
+
+// Reference export: a 60-frame, 160x90, 30 fps timeline with a red square and a 440 Hz tone. Asserts
+// what must hold for any encoder (geometry, frame count, frame rate, duration, decoded sample count,
+// RGB channel order, tone survives) and never compares encoded bytes. Tolerances: video frames exact
+// (the exporter owns the frame count); audio +-2048 samples (AAC priming and padding is up to two
+// 1024-sample frames); duration +-0.1 s; red channel dominant by >100 levels after lossy encode.
+void EngineTest::exporterSyntheticReferenceHasKnownGeometryDurationAndAudio()
+{
+    if (!GpuCompositor::isAvailable())
+        QSKIP("No GPU compositor available");
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString tone = dir.filePath(QStringLiteral("tone.wav"));
+    if (!makeToneWav(tone, 2.0, 0.5))
+        QSKIP("ffmpeg not available to generate a test tone");
+
+    drift::Project project = frameRateTestProject(30);
+    project.tracks()[0].clips[0].timelineDuration = drift::secondsToUs(2.0);
+    drift::Track audio{.id = {}, .type = drift::TrackType::Audio, .clips = {}, .transitions = {}, .name = {}, .number = 0, .muted = false, .hidden = false, .locked = false, .solo = false, .excludeFromExport = false, .generatedBy = {}, .volume = 1.0, .pan = 0.0, .clipDisplay = drift::Track::ClipDisplay::Both, .showChannelWaveforms = false, .heightScale = 1.0, .lanesCollapsed = false, .adjustmentScope = drift::AdjustmentScope::AllBelow, .parentTrackId = {}, .spanEndTrackId = {}};
+    drift::Clip toneClip;
+    toneClip.id = QStringLiteral("tone");
+    toneClip.type = drift::ClipType::Audio;
+    toneClip.path = tone;
+    toneClip.timelineStart = 0;
+    toneClip.timelineDuration = drift::secondsToUs(2.0);
+    toneClip.srcIn = 0;
+    toneClip.srcOut = drift::secondsToUs(2.0);
+    audio.clips.append(toneClip);
+    project.tracks().append(audio);
+
+    AVRational rate{};
+    int64_t frames = 0;
+    QString out;
+    if (!exportAtRate(project, 0, 1, dir.path(), QStringLiteral("ref"), rate, frames, &out))
+        QSKIP("No usable encoder in this FFmpeg build");
+
+    QCOMPARE(int64_t(frames), int64_t(60));
+    QVERIFY2(std::abs(av_q2d(rate) - 30.0) < 0.01, qPrintable(QStringLiteral("frame rate %1").arg(av_q2d(rate))));
+    QCOMPARE(probeField(out, QStringLiteral("v:0"), QStringLiteral("width")).trimmed(), QStringLiteral("160"));
+    QCOMPARE(probeField(out, QStringLiteral("v:0"), QStringLiteral("height")).trimmed(), QStringLiteral("90"));
+
+    QByteArray fmtOut;
+    QVERIFY(runProcess(QStandardPaths::findExecutable(QStringLiteral("ffprobe")),
+                       {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-show_entries"),
+                        QStringLiteral("format=duration"), QStringLiteral("-of"), QStringLiteral("csv=p=0"), out},
+                       &fmtOut));
+    QVERIFY2(std::abs(fmtOut.trimmed().toDouble() - 2.0) < 0.1, fmtOut.constData());
+
+    QByteArray pcm;
+    QVERIFY(runProcess(ffmpegExe(),
+                       {QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-i"), out,
+                        QStringLiteral("-vn"), QStringLiteral("-f"), QStringLiteral("s16le"),
+                        QStringLiteral("-ac"), QStringLiteral("2"), QStringLiteral("-ar"), QStringLiteral("48000"),
+                        QStringLiteral("-")},
+                       &pcm));
+    const qint64 samples = pcm.size() / 4;
+    QVERIFY2(std::llabs(samples - 96000) <= 2048, qPrintable(QStringLiteral("%1 sample frames, expected 96000").arg(samples)));
+    const float peak = peakOf(out);
+    QVERIFY2(peak > 0.35f && peak < 0.65f, qPrintable(QStringLiteral("tone peak %1").arg(peak)));
+
+    ClipReader reader;
+    QVERIFY(reader.open(out));
+    QImage frame;
+    QVERIFY(reader.readVideoFrameAt(drift::secondsToUs(1.0), frame, 160, 90));
+    QCOMPARE(frame.size(), QSize(160, 90));
+    const QColor centre = frame.pixelColor(80, 45);
+    QVERIFY2(centre.red() - centre.blue() > 100 && centre.red() > 150,
+             qPrintable(centre.name()));
+}
+
+// Layers with known straight alpha over a black canvas on the GPU compositor. The GPU path is not
+// bit-exact against a CPU blend (8-bit render targets, driver rounding), so each channel is allowed
+// +-3 levels; the expected values are the analytic source-over results.
+void EngineTest::compositorBlendsKnownAlphaLayers()
+{
+    if (!GpuCompositor::isAvailable())
+        QSKIP("No GPU compositor available");
+
+    const auto layerOf = [](const QColor &color, double opacity) {
+        QImage img(64, 64, QImage::Format_RGBA8888);
+        img.fill(color);
+        GpuItem item;
+        item.layer.valid = true;
+        item.layer.source = img;
+        item.layer.rect = QRectF(0, 0, 64, 64);
+        item.layer.opacity = opacity;
+        return item;
+    };
+    const auto renderOf = [&](const QList<GpuItem> &items) {
+        GpuScene scene;
+        scene.canvasSize = QSize(64, 64);
+        scene.backgroundColor = Qt::black;
+        scene.items = items;
+        return GpuCompositor::render(scene).convertToFormat(QImage::Format_RGBA8888);
+    };
+    const auto near = [](const QColor &got, int r, int g, int b) {
+        return qAbs(got.red() - r) <= 3 && qAbs(got.green() - g) <= 3 && qAbs(got.blue() - b) <= 3
+               && got.alpha() >= 252;
+    };
+
+    const QImage solid = renderOf({layerOf(QColor(255, 0, 0, 255), 1.0)});
+    QVERIFY(!solid.isNull());
+    QVERIFY2(near(solid.pixelColor(32, 32), 255, 0, 0), qPrintable(solid.pixelColor(32, 32).name()));
+
+    const QImage half = renderOf({layerOf(QColor(255, 0, 0, 255), 1.0), layerOf(QColor(0, 0, 255, 255), 0.5)});
+    QVERIFY2(near(half.pixelColor(32, 32), 128, 0, 128), qPrintable(half.pixelColor(32, 32).name()));
+
+    const QImage srcAlpha = renderOf({layerOf(QColor(255, 0, 0, 255), 1.0), layerOf(QColor(0, 255, 0, 128), 1.0)});
+    QVERIFY2(near(srcAlpha.pixelColor(32, 32), 127, 128, 0), qPrintable(srcAlpha.pixelColor(32, 32).name()));
+
+    const QImage overBlack = renderOf({layerOf(QColor(0, 255, 0, 128), 1.0)});
+    QVERIFY2(near(overBlack.pixelColor(32, 32), 0, 128, 0), qPrintable(overBlack.pixelColor(32, 32).name()));
 }
 
 // The point of the feature: a higher export rate must yield genuinely new frames
