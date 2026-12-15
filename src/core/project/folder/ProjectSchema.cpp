@@ -649,6 +649,18 @@ QJsonObject schemaFor(const QString &kind)
     } else if (kind == QLatin1String("track")) {
         schema = glazeSchema<drift::Track>();
         aliasClip(&schema);
+        // The folder writer adds folder-only keys (sidecars) to each clip, which glaze's closed
+        // inline clip schema rejects. Validate clips against the documented clip instead.
+        QJsonObject defs = schema.value(QStringLiteral("$defs")).toObject();
+        QJsonObject clip = defs.value(QStringLiteral("clip")).toObject();
+        overlayDocs(&clip, *kindDescription(QStringLiteral("clip")));
+        defs.insert(QStringLiteral("clip"), clip);
+        schema.insert(QStringLiteral("$defs"), defs);
+        QJsonObject properties = schema.value(QStringLiteral("properties")).toObject();
+        QJsonObject clips = properties.value(QStringLiteral("clips")).toObject();
+        clips.insert(QStringLiteral("items"), QJsonObject{{QStringLiteral("$ref"), QStringLiteral("#/$defs/clip")}});
+        properties.insert(QStringLiteral("clips"), clips);
+        schema.insert(QStringLiteral("properties"), properties);
     } else if (kind == QLatin1String("clip")) {
         schema = clipSchema();
     } else if (kind == QLatin1String("bin")) {
