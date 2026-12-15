@@ -208,7 +208,7 @@ drift_add_test(NAME PdfSource COMMAND tst_pdfsource)
 # needs them instead of once per test. The tests pin DRIFT_VERSION to the project version.
 # ThemeManager uses ZipArchive and AndroidUri: the driftapp tests get them from driftcore/driftengine,
 # the theme-only tests compile them themselves.
-add_library(drifttesttheme STATIC
+add_library(drifttesttheme ${DRIFT_LIB_TYPE}
     ../src/ui/theme/ThemeManager.cpp
     ../src/core/base/Json.cpp
     ${DRIFT_THEME_TOKEN_SOURCES}
@@ -216,9 +216,12 @@ add_library(drifttesttheme STATIC
 target_include_directories(drifttesttheme PUBLIC ../src)
 target_include_directories(drifttesttheme SYSTEM PUBLIC ${CMAKE_SOURCE_DIR}/third_party/glaze/include)
 target_link_libraries(drifttesttheme PUBLIC Qt6::Qml Qt6::Quick)
+if(DRIFT_LIB_TYPE STREQUAL "SHARED" AND APPLE)
+    target_link_options(drifttesttheme PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
 
 # The theme-only tests (no driftcore/driftengine) share one compile of these two instead of one each.
-add_library(drifttestzip STATIC
+add_library(drifttestzip ${DRIFT_LIB_TYPE}
     ../src/core/base/ZipArchive.cpp
     ../src/engine/platform/AndroidUri.cpp
 )
@@ -226,7 +229,7 @@ target_include_directories(drifttestzip PUBLIC ../src)
 target_link_libraries(drifttestzip PUBLIC Qt6::Core ZLIB::ZLIB)
 
 # The node graph models and controller, compiled once for the graph mapping tests.
-add_library(drifttestnodegraph STATIC
+add_library(drifttestnodegraph ${DRIFT_LIB_TYPE}
     ../src/ui/nodes/NodeListModel.cpp
     ../src/ui/nodes/EdgeListModel.cpp
     ../src/ui/nodes/NodeGraphController.cpp
@@ -234,7 +237,7 @@ add_library(drifttestnodegraph STATIC
 target_include_directories(drifttestnodegraph PUBLIC ../src)
 target_link_libraries(drifttestnodegraph PUBLIC Qt6::Core Qt6::Gui Qt6::Qml)
 
-add_library(drifttestapp STATIC
+add_library(drifttestapp ${DRIFT_LIB_TYPE}
     ../src/app/online/addons/AddonManager.cpp
     ../src/app/mcp/protocol/McpProtocol.cpp
     ../src/app/online/marketplace/MarketSourceBrowser.cpp
@@ -243,6 +246,9 @@ add_library(drifttestapp STATIC
 )
 target_link_libraries(drifttestapp PUBLIC drifttesttheme driftapp driftcore driftengine)
 target_compile_definitions(drifttestapp PRIVATE DRIFT_VERSION="${PROJECT_VERSION}")
+if(DRIFT_LIB_TYPE STREQUAL "SHARED" AND APPLE)
+    target_link_options(drifttestapp PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
 
 qt_add_executable(tst_editorstate tst_editorstate.cpp)
 target_include_directories(tst_editorstate PRIVATE ../src)
@@ -982,6 +988,25 @@ add_dependencies(drift_tests_quick ${_drift_quick_targets})
 
 if(DRIFT_FUZZ)
     add_subdirectory(fuzz)
+endif()
+
+if(DRIFT_PCH)
+    foreach(_t drifttesttheme drifttestnodegraph drifttestapp)
+        target_precompile_headers(${_t} PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_SOURCE_DIR}/src/pch/DriftPch.h>")
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+        endif()
+    endforeach()
+    foreach(_t tst_core tst_keyframeview tst_input tst_manip tst_crashreport tst_scenarios)
+        if(TARGET ${_t})
+            target_precompile_headers(${_t} PRIVATE
+                "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_SOURCE_DIR}/src/pch/DriftTestPch.h>")
+            if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+                target_compile_options(${_t} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>")
+            endif()
+        endif()
+    endforeach()
 endif()
 
 drift_directory_warnings()

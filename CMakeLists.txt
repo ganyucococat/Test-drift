@@ -12,6 +12,10 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
+# Internal targets do not generate headers that downstream target moc passes read; turning off
+# AUTOGEN_ORIGIN_DEPENDS lets moc run in parallel across driftcore/driftengine/driftapp/drift
+# instead of serialising every target's moc behind compiling its upstream static libraries.
+set(CMAKE_AUTOGEN_ORIGIN_DEPENDS OFF)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 include(DriftBuildSpeed)
@@ -24,6 +28,20 @@ option(DRIFT_PCH "Use a precompiled header for the core, engine and app targets"
 option(DRIFT_QML_CACHEGEN "Compile QML to bytecode/C++ (slow); OFF for fast dev builds" ON)
 option(DRIFT_BUILD_TESTS "Build the test suite" ON)
 option(DRIFT_BUILD_TOOLS "Build the CLI tools" ON)
+# Unix dev and test builds link 80+ test executables against driftcore/driftengine/driftapp.
+# Building those internal libraries SHARED avoids duplicating hundreds of MB of static archives
+# into every test binary and makes linking and CI artifact transfer much faster. Packaging builds
+# keep STATIC so bundles carry no extra internal shared libraries.
+option(DRIFT_SHARED_LIBS "Build internal Drift libraries as shared libraries (Unix dev/test builds)" OFF)
+if(DRIFT_SHARED_LIBS AND UNIX AND NOT ANDROID AND NOT EMSCRIPTEN)
+    set(DRIFT_LIB_TYPE SHARED)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    if(NOT APPLE)
+        set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+    endif()
+else()
+    set(DRIFT_LIB_TYPE STATIC)
+endif()
 
 option(WITH_BGREMOVAL "Enable OpenCV-based background removal" OFF)
 # Skia (Ganesh/GL) draws text, shapes and Lottie/SVG clips on the GPU; see
@@ -550,7 +568,7 @@ qt_standard_project_setup(REQUIRES 6.5)
 qt_policy(SET QTP0004 NEW)
 
 # --- core: domain model, no GUI ---------------------------------------------
-add_library(driftcore STATIC
+add_library(driftcore ${DRIFT_LIB_TYPE}
     src/core/effects/Effect.h
     src/core/effects/Effect.cpp
     src/core/effects/EffectPreset.h
@@ -749,7 +767,7 @@ qt_add_resources(driftcore "drift_title_templates"
 # library of their own is what stops JUCE's headers, its compile definitions and its build time
 # from spreading across driftengine. AudioEffectRack.h is the only header that leaves here and it
 # mentions no JUCE type, so driftengine stays JUCE-free at the source level.
-add_library(driftaudiodsp STATIC
+add_library(driftaudiodsp ${DRIFT_LIB_TYPE}
     src/engine/audio/dsp/AudioStage.h
     src/engine/audio/dsp/AudioEffectProcessor.h
     src/engine/audio/dsp/AudioEffectProcessor.cpp
@@ -843,7 +861,7 @@ else()
         "$<IF:$<C_COMPILER_ID:MSVC>,/FI${CMAKE_SOURCE_DIR}/cmake/lua_seed.h,SHELL:-include ${CMAKE_SOURCE_DIR}/cmake/lua_seed.h>")
 endif()
 
-add_library(driftprocedural STATIC
+add_library(driftprocedural ${DRIFT_LIB_TYPE}
     src/engine/procedural/LuaInclude.h
     src/engine/procedural/LuaSandbox.h
     src/engine/procedural/LuaSandbox.cpp
@@ -864,7 +882,7 @@ add_library(driftprocedural STATIC
 target_include_directories(driftprocedural PUBLIC src)
 target_link_libraries(driftprocedural PUBLIC drift_lua)
 
-add_library(driftforge STATIC
+add_library(driftforge ${DRIFT_LIB_TYPE}
     src/app/forge/doc/ForgeDoc.cpp
     src/app/forge/doc/Kinds.cpp
     src/app/forge/doc/Naming.cpp
@@ -914,7 +932,7 @@ qt_add_resources(driftforge "drift_forge_ir"
 )
 
 # --- engine: FFmpeg-facing code, no QML deps -------------------------------
-add_library(driftengine STATIC
+add_library(driftengine ${DRIFT_LIB_TYPE}
     src/engine/addons/AddonPackage.h
     src/engine/addons/AddonPackage.cpp
     src/engine/addons/AddonRegistry.h
@@ -1407,7 +1425,7 @@ if(NOT EMSCRIPTEN AND NOT ANDROID)
     unset(CMAKE_SKIP_INSTALL_RULES)
 endif()
 
-add_library(driftsurfaces STATIC
+add_library(driftsurfaces ${DRIFT_LIB_TYPE}
     src/app/surfaces/ControlSurfaceManager.h
     src/app/surfaces/SurfaceGadgets.h
     src/app/qmldata/KeyValueEntry.h
@@ -1454,7 +1472,13 @@ endif()
 # The app sources the tests also need, compiled once. Files that read the endpoint/version
 # defines drift sets (or that carry QML_ELEMENT) stay in drift; the tests compile them once more,
 # with their own defines, in drifttestapp (tests/CMakeLists.txt).
-add_library(driftapp STATIC)
+add_library(driftapp ${DRIFT_LIB_TYPE})
+if(DRIFT_LIB_TYPE STREQUAL "SHARED" AND APPLE)
+    # driftapp references AddonManager/MarketTransport/McpProtocol, which live in drift (for the
+    # app) and drifttestapp (for tests). macOS two-level namespace rejects unresolved symbols in a
+    # dylib unless dynamic_lookup is enabled.
+    target_link_options(driftapp PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
 target_include_directories(driftapp PUBLIC src)
 # qmltyperegistrar reads the metatypes of linked libraries for the QML_FOREIGN wrappers in
 # src/app/QmlForeignTypes.h, src/app/QmlValueTypes.h and src/ui/qmltypes/CoreValueTypes.h.
@@ -3811,8 +3835,14 @@ target_compile_definitions(driftapp PRIVATE
     DRIFT_MARKET_CLIENT_KEY="${DRIFT_MARKET_CLIENT_KEY}"
 )
 
+if(DRIFT_LIB_TYPE STREQUAL "SHARED")
+    # drift compiles AddonManager/MarketTransport/McpProtocol directly while libdriftapp.so calls
+    # into them; ENABLE_EXPORTS ensures the executable's dynamic symbol table exposes them.
+    set_target_properties(drift PROPERTIES ENABLE_EXPORTS ON)
+endif()
+
 if(DRIFT_PCH)
-    foreach(_t driftcore driftengine driftapp drift)
+    foreach(_t driftcore driftforge driftengine driftsurfaces driftapp drift)
         target_precompile_headers(${_t} PRIVATE
             "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_SOURCE_DIR}/src/pch/DriftPch.h>")
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
