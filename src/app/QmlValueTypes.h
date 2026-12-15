@@ -1356,6 +1356,7 @@ struct DownloadResultQml
     Q_GADGET
     QML_FOREIGN(DownloadResult)
     QML_VALUE_TYPE(downloadResult)
+    QML_STRUCTURED_VALUE
 };
 
 struct DownloadJobQml
