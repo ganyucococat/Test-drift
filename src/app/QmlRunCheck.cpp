@@ -163,6 +163,7 @@ void messageHandler(QtMsgType type, const QMessageLogContext &context, const QSt
         }
         record(std::move(r));
     }
+    // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): install() sets it; Qt never returns a null previous handler
     state().previous(type, context, message);
 }
 
@@ -378,6 +379,7 @@ void watchEngine(QQmlApplicationEngine *engine)
             }
             const QByteArray file = e.url().toString().toUtf8();
             const QMessageLogContext context(file.constData(), e.line(), nullptr, "qml");
+            // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): install() ran before this connection
             state().previous(e.messageType(), context, e.toString());
         }
     });

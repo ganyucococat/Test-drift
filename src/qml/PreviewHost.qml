@@ -16,11 +16,15 @@ Window {
 
     // Read by QmlRunCheck (src/app/QmlRunCheck.cpp), which drives the phases of an automated run.
     readonly property bool fixtureActive: loader.status === Loader.Ready && loader.item !== null
+    // Fixtures are arbitrary components: Loader.item is a QObject to qmllint, and previewReady,
+    // expectedDiagnostics and implicit sizes are looked up on the loaded fixture at runtime.
+    // qmllint disable missing-property
     // A fixture with async setup (imports, probes) holds previewReady false until it is done.
     readonly property bool fixtureReady: fixtureActive && loader.item.previewReady !== false
     // Diagnostics a fixture raises on purpose, as [{ message: "substring", count: n }].
     readonly property string expectedDiagnostics: fixtureActive && loader.item.expectedDiagnostics !== undefined
                                                   ? JSON.stringify(loader.item.expectedDiagnostics) : "[]"
+    // qmllint enable missing-property
     property bool finished: false
 
     function resolve() {
@@ -91,8 +95,10 @@ Window {
 
         // Sized to the content, not the window: a tiling WM may not give the window its requested
         // size, and the shot must still show the whole component.
+        // qmllint disable missing-property
         width: loader.item && loader.item.implicitWidth > 0 ? loader.item.implicitWidth : root.width
         height: loader.item && loader.item.implicitHeight > 0 ? loader.item.implicitHeight : root.height
+        // qmllint enable missing-property
 
         Rectangle {
             anchors.fill: parent
@@ -120,10 +126,12 @@ Window {
                     tool.open()
                 else if (tool && typeof tool.show === "function")
                     tool.show()
+                // qmllint disable missing-property
                 if (item && item.implicitWidth > 0 && item.implicitHeight > 0) {
                     root.width = item.implicitWidth
                     root.height = item.implicitHeight
                 }
+                // qmllint enable missing-property
             }
         }
 
