@@ -477,6 +477,131 @@ class FileRegistry(unittest.TestCase):
         self.assertIn(verify.SETUP_HINT, err.getvalue())
 
 
+DRAFT = "https://json-schema.org/draft/2020-12/schema"
+CLOSED = {"$schema": DRAFT, "type": "object", "additionalProperties": False,
+          "properties": {"$schema": {"type": "string"}, "name": {"type": "string"}}}
+TOOL = {"name": "add_text", "inputSchema": {"type": "object", "additionalProperties": False,
+                                            "properties": {"text": {"type": "string"}}}}
+
+
+def write_export(out: Path, project: dict | None = None, schema: dict = CLOSED, tools: list | None = None) -> Path:
+    """A contractsexport output: <out>/sample.driftproj with project + track schemas, and mcp-tools.json."""
+    folder = out / "sample.driftproj"
+    (folder / ".drift" / "schema").mkdir(parents=True, exist_ok=True)
+    (folder / "timeline" / "tracks").mkdir(parents=True, exist_ok=True)
+    for kind in ("project", "track"):
+        (folder / ".drift" / "schema" / f"{kind}.schema.json").write_text(json.dumps(schema))
+    (folder / "project.json").write_text(json.dumps(
+        project if project is not None else {"$schema": ".drift/schema/project.schema.json", "name": "p"}))
+    (folder / "timeline" / "tracks" / "01.json").write_text(
+        json.dumps({"$schema": "../../.drift/schema/track.schema.json", "name": "t"}))
+    (out / "mcp-tools.json").write_text(json.dumps(tools if tools is not None else [TOOL]))
+    return folder
+
+
+class Contracts(unittest.TestCase):
+    """The generated-contract validators, each against a known-good and a deliberately invalid export."""
+
+    @classmethod
+    def setUpClass(cls):
+        import jsonschema
+        cls.jsonschema = jsonschema
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name)
+        self.ctx = {"jsonschema": self.jsonschema, "schemas": {}}
+
+    def test_project_folder(self):
+        folder = write_export(self.out)
+        self.assertEqual(verify.project_folder_problems(folder, self.ctx), ({}, {"project", "track"}))
+
+    def test_project_folder_rejects(self):
+        for project, why in (({"$schema": ".drift/schema/project.schema.json", "name": "p", "extra": 1}, "'extra' was unexpected"),
+                             ({"$schema": ".drift/schema/project.schema.json", "name": 3}, "/name: 3 is not of type"),
+                             ({"name": "p"}, "no $schema"),
+                             ({"$schema": "../elsewhere.schema.json", "name": "p"}, "is not a schema in")):
+            with self.subTest(why=why):
+                folder = write_export(self.out, project=project)
+                problems, _ = verify.project_folder_problems(folder, {"jsonschema": self.jsonschema, "schemas": {}})
+                self.assertIn(why, " | ".join(p["detail"] for p in problems["project.json"]))
+        folder = write_export(self.out, schema=dict(CLOSED, type="objekt"))
+        problems, _ = verify.project_folder_problems(folder, self.ctx)
+        self.assertIn("invalid schema", problems[".drift/schema/track.schema.json"][0]["detail"])
+
+    def test_mcp_tools(self):
+        self.assertEqual(verify.mcp_tool_problems([TOOL, dict(TOOL, name="cut")], self.ctx), {})
+        bad = {"name": "bad", "inputSchema": {"type": "object", "properties": {"a": {"type": 5}}}}
+        remote = {"name": "remote", "inputSchema": {"type": "object", "properties": {"a": {"$ref": "https://x/y.json"}}}}
+        found = verify.mcp_tool_problems([TOOL, TOOL, bad, remote, {"name": "none"}], self.ctx)
+        self.assertEqual(found["mcp:add_text"][0]["detail"], "duplicate tool name")
+        self.assertIn("invalid inputSchema", found["mcp:bad"][0]["detail"])
+        self.assertIn("non-local reference https://x/y.json", found["mcp:remote"][0]["detail"])
+        self.assertIn("not an object schema", found["mcp:none"][0]["detail"])
+        self.assertIn("mcp-tools.json", verify.mcp_tool_problems([], self.ctx))
+
+    def test_controls_catch_a_validator_that_accepts_everything(self):
+        folder = write_export(self.out)
+        self.assertEqual(verify.contract_controls(folder, [TOOL], self.ctx), [])
+        open_schema = {k: v for k, v in CLOSED.items() if k != "additionalProperties"}
+        folder = write_export(self.out / "open", schema=open_schema)
+        self.assertEqual(verify.contract_controls(folder, [TOOL], self.ctx), ["project.json with an unknown key"])
+
+    def run_contracts(self, export=None, returncode=0, exe=True, kinds=("project", "track")):
+        build = self.out / ("build" if exe else "unbuilt")
+        (build / "tests").mkdir(parents=True, exist_ok=True)
+        if exe:
+            (build / "tests" / ("contractsexport.exe" if sys.platform == "win32" else "contractsexport")).write_text("")
+
+        def fake_run(cmd, **kw):
+            if export:
+                export(Path(cmd[1]))
+            return types.SimpleNamespace(returncode=returncode, stderr="boom")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                mock.patch.object(verify.subprocess, "run", side_effect=fake_run) as run, \
+                mock.patch.object(verify, "CONTRACT_SCHEMAS", set(kinds)):
+            code = verify.main(["contracts", "--build-dir", str(build)])
+        return code, out.getvalue(), run
+
+    def test_cmd_ok(self):
+        code, text, run = self.run_contracts(write_export)
+        self.assertEqual(code, verify.OK, text)
+        self.assertEqual(run.call_args.args[0][1], str(self.out / "build" / "contracts"))
+        self.assertIn("4 project file(s) and 1 MCP tool schema(s) valid", text)
+
+    def test_cmd_invalid_project_fails(self):
+        code, text, _ = self.run_contracts(lambda out: write_export(
+            out, project={"$schema": ".drift/schema/project.schema.json", "name": "p", "extra": 1}))
+        self.assertEqual(code, verify.FAILED)
+        self.assertIn("FAILED     project.json: /: Additional properties", text)
+
+    def test_cmd_missing_kind_is_incomplete(self):
+        code, text, _ = self.run_contracts(write_export, kinds=("project", "track", "sequence"))
+        self.assertEqual(code, verify.INCOMPLETE)
+        self.assertIn("the sample project uses no sequence.schema.json", text)
+
+    def test_cmd_exporter_failure_and_missing_exporter(self):
+        code, text, _ = self.run_contracts(returncode=3)
+        self.assertEqual(code, verify.FAILED)
+        self.assertIn("contractsexport exited 3", text)
+        code, text, run = self.run_contracts(exe=False)
+        self.assertEqual(code, verify.INCOMPLETE)
+        self.assertIn("is not built", text)
+        run.assert_not_called()
+
+    def test_cmd_no_export_reads_existing_dir(self):
+        write_export(self.out / "elsewhere")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(verify.subprocess, "run") as run, \
+                mock.patch.object(verify, "CONTRACT_SCHEMAS", {"project", "track"}):
+            code = verify.main(["contracts", "--no-export", "--export-dir", str(self.out / "elsewhere")])
+        self.assertEqual(code, verify.OK, out.getvalue())
+        run.assert_not_called()
+
+
 class Memory(unittest.TestCase):
     CLEAN = "PASS   : tst::a()\nAddressSanitizer exit stats:\nStats: 0M malloced\n"
     LEAK = ("=================================================================\n"

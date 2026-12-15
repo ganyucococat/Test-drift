@@ -7,6 +7,7 @@
   release   check collected summary.json files against the required platforms
   quick   build the selected suites' test executables, run them and write a report
   schemas validate the shipped data files against the files registry, before any build
+  contracts  validate the generated project schemas, a writer-made project and the MCP tool schemas
   qml     smoke-load the editor, self-test the QML check, then load every preview fixture
   memory  run the lifetime cycles and the smoke load under ASan/LSan/UBSan
   suppressions  check the sanitizer suppression counts against the recorded ones
@@ -48,6 +49,14 @@ class that is not validated (docs, third-party, ...). An unassigned file is inco
 needs jsonschema (scripts/dev/requirements-verify.txt) in a virtualenv:
   python3 -m venv ~/.venvs/drift-verify && ~/.venvs/drift-verify/bin/pip install -r scripts/dev/requirements-verify.txt
 
+`contracts` runs <build>/tests/contractsexport (cmake --build <build> --target contractsexport), which
+writes a small project folder with the real writer, the schemas ProjectSchema generates into its
+.drift/schema/, and every MCP tool descriptor (mcp-tools.json). Each schema is checked against the
+Draft 2020-12 metaschema, each project file against the schema its `$schema` names (local files only),
+and each tool's inputSchema against the metaschema. A mutated project file, schema and tool schema
+must each be rejected. --export-dir/--no-export validate an export made elsewhere (for example in a
+build container), with the same jsonschema venv as `schemas`.
+
 Exit codes: 0 every selected requirement met, 1 a test or product failure, 2 an invalid
 selection, a missing prerequisite or incomplete evidence.
 """
@@ -64,6 +73,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import xml.etree.ElementTree as ET
@@ -1296,13 +1306,16 @@ def validate_json_schema(path: Path, ctx: dict) -> list[dict]:
     return found
 
 
-def validate_against_schema(path: Path, schema_path: Path, ctx: dict) -> list[dict]:
+def schema_errors(doc: object, schema_path: Path, ctx: dict) -> list[dict]:
     jsonschema = ctx["jsonschema"]
     if schema_path not in ctx["schemas"]:
         ctx["schemas"][schema_path] = jsonschema.Draft202012Validator(load_json(schema_path.read_bytes()))
-    doc = load_json(path.read_bytes())
     return [{"severity": "error", "detail": f"/{'/'.join(map(str, e.absolute_path))}: {e.message}"}
             for e in sorted(ctx["schemas"][schema_path].iter_errors(doc), key=lambda e: list(map(str, e.absolute_path)))]
+
+
+def validate_against_schema(path: Path, schema_path: Path, ctx: dict) -> list[dict]:
+    return schema_errors(load_json(path.read_bytes()), schema_path, ctx)
 
 
 def validate_xml(path: Path, ctx: dict) -> list[dict]:
@@ -1419,6 +1432,149 @@ def cmd_schemas(args) -> int:
     return INCOMPLETE if unassigned else OK
 
 
+# --- generated contracts -----------------------------------------------------------------------
+
+# Schemas the exported sample project must use, so a writer that stops producing a kind (or an
+# export that writes nothing) cannot pass by validating less.
+CONTRACT_SCHEMAS = {"project", "asset", "bin", "markers", "track", "sequence", "sidecar.effects", "sidecar.keyframes"}
+SCHEMA_DIR = Path(".drift/schema")
+
+
+def project_folder_problems(folder: Path, ctx: dict) -> tuple[dict[str, list[dict]], set[str]]:
+    """Every generated schema against the Draft 2020-12 metaschema, every other file against its own
+    `$schema`. Returns the problems per relative path and the schema kinds the files used."""
+    results: dict[str, list[dict]] = {}
+    used: set[str] = set()
+    schema_root = (folder / SCHEMA_DIR).resolve()
+    paths = sorted(folder.rglob("*.json"))
+    schemas = [p for p in paths if p.parent.resolve() == schema_root]
+    for path in schemas:
+        if found := validate_json_schema(path, ctx):
+            results[path.relative_to(folder).as_posix()] = found
+    for path in paths:
+        if path in schemas:
+            continue
+        rel = path.relative_to(folder).as_posix()
+        try:
+            doc = load_json(path.read_bytes())
+        except (UnicodeDecodeError, ValueError) as e:
+            found = [{"severity": "error", "detail": str(e)}]
+        else:
+            ref = doc.get("$schema") if isinstance(doc, dict) else None
+            target = (path.parent / ref).resolve() if isinstance(ref, str) else None
+            if target is None:
+                found = [{"severity": "error", "detail": "no $schema"}]
+            elif target.parent != schema_root or not target.is_file():
+                found = [{"severity": "error", "detail": f"$schema {ref} is not a schema in {SCHEMA_DIR}"}]
+            elif target.relative_to(folder.resolve()).as_posix() in results:
+                found = [{"severity": "error", "detail": f"$schema {ref} is invalid"}]
+            else:
+                used.add(target.name.removesuffix(".schema.json"))
+                found = schema_errors(doc, target, ctx)
+        if found:
+            results[rel] = found
+    return results, used
+
+
+def mcp_tool_problems(tools: object, ctx: dict) -> dict[str, list[dict]]:
+    """Every MCP tool descriptor's inputSchema against the Draft 2020-12 metaschema (MCP's default
+    dialect), with local references only and unique tool names."""
+    jsonschema = ctx["jsonschema"]
+    if not isinstance(tools, list) or not tools:
+        return {"mcp-tools.json": [{"severity": "error", "detail": "expected a non-empty list of tools"}]}
+    results: dict[str, list[dict]] = {}
+    seen: set[str] = set()
+    for i, tool in enumerate(tools):
+        name = tool.get("name") if isinstance(tool, dict) else None
+        key = f"mcp:{name}" if isinstance(name, str) and name else f"mcp:#{i}"
+        schema = tool.get("inputSchema") if isinstance(tool, dict) else None
+        found = []
+        if key in seen:
+            found.append({"severity": "error", "detail": "duplicate tool name"})
+        seen.add(key)
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            found.append({"severity": "error", "detail": "inputSchema is not an object schema"})
+        else:
+            found += [{"severity": "error", "detail": f"non-local reference {r}"} for r in external_refs(schema)]
+            try:
+                jsonschema.Draft202012Validator.check_schema(schema)
+            except jsonschema.SchemaError as e:
+                found.append({"severity": "error",
+                              "detail": f"invalid inputSchema at /{'/'.join(map(str, e.path))}: {e.message}"})
+        if found:
+            results[key] = found
+    return results
+
+
+def contract_controls(folder: Path, tools: list, ctx: dict) -> list[str]:
+    """Deliberately invalid variants of the exported files. Each must be rejected, or a validator that
+    accepts everything would pass the real ones too. Returns the controls that were accepted."""
+    accepted = []
+    project = load_json((folder / "project.json").read_bytes())
+    project["contractProbe"] = True  # project.json is a closed kind
+    if not schema_errors(project, (folder / SCHEMA_DIR / "project.schema.json").resolve(), ctx):
+        accepted.append("project.json with an unknown key")
+    schema = load_json((folder / SCHEMA_DIR / "track.schema.json").read_bytes())
+    schema["type"] = "objekt"
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = Path(tmp) / "track.schema.json"
+        bad.write_text(json.dumps(schema))
+        if not validate_json_schema(bad, ctx):
+            accepted.append("track.schema.json with type 'objekt'")
+    tool = dict(tools[0], inputSchema=dict(tools[0]["inputSchema"], type=5))
+    if not mcp_tool_problems([tool], ctx):
+        accepted.append(f"{tool['name']} inputSchema with type 5")
+    return accepted
+
+
+def cmd_contracts(args) -> int:
+    try:
+        import jsonschema
+    except ImportError:
+        print(f"jsonschema is not installed for {sys.executable}. Set up the verification venv:\n  {SETUP_HINT}",
+              file=sys.stderr)
+        return INCOMPLETE
+    build = Path(args.build_dir).resolve()
+    out = Path(args.export_dir).resolve() if args.export_dir else build / "contracts"
+    if not args.no_export:
+        exe = build / "tests" / ("contractsexport.exe" if os.name == "nt" else "contractsexport")
+        if not exe.is_file():
+            print(f"INCOMPLETE {exe} is not built: cmake --build {args.build_dir} --target contractsexport")
+            return INCOMPLETE
+        proc = subprocess.run([str(exe), str(out)], capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(f"FAILED     contractsexport exited {proc.returncode}:\n{proc.stderr}")
+            return FAILED
+    folder = out / "sample.driftproj"
+    tools_path = out / "mcp-tools.json"
+    if not (folder / "project.json").is_file() or not tools_path.is_file():
+        print(f"INCOMPLETE {out} holds no export (sample.driftproj/project.json, mcp-tools.json)")
+        return INCOMPLETE
+
+    ctx = {"jsonschema": jsonschema, "schemas": {}}
+    results, used = project_folder_problems(folder, ctx)
+    try:
+        tools = load_json(tools_path.read_bytes())
+    except (UnicodeDecodeError, ValueError) as e:
+        tools = None
+        results["mcp-tools.json"] = [{"severity": "error", "detail": str(e)}]
+    else:
+        results.update(mcp_tool_problems(tools, ctx))
+    errors = [(f, p) for f, ps in results.items() for p in ps]
+    for f, p in errors:
+        print(f"FAILED     {f}: {p['detail']}")
+    if errors:
+        return FAILED
+
+    incomplete = [f"the sample project uses no {k}.schema.json" for k in sorted(CONTRACT_SCHEMAS - used)]
+    incomplete += [f"a validator accepted {c}" for c in contract_controls(folder, tools, ctx)]
+    for line in incomplete:
+        print(f"INCOMPLETE {line}")
+    files = sum(1 for _ in folder.rglob("*.json"))
+    print(f"{files} project file(s) and {len(tools)} MCP tool schema(s) valid; {len(incomplete)} incomplete")
+    return INCOMPLETE if incomplete else OK
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -1469,6 +1625,10 @@ def main(argv: list[str] | None = None) -> int:
     release.add_argument("--reports", required=True, help="directory holding the collected reports (searched recursively)")
     schemas = sub.add_parser("schemas", help="validate the shipped data files before any build")
     schemas.add_argument("--verbose", action="store_true", help="list every warning, not only the counts")
+    contracts = sub.add_parser("contracts", help="validate the generated project and MCP schemas and a written project")
+    contracts.add_argument("--build-dir", default="build-dev", help="build directory with contractsexport (default: build-dev)")
+    contracts.add_argument("--export-dir", help="where the export goes (default: <build-dir>/contracts)")
+    contracts.add_argument("--no-export", action="store_true", help="validate what --export-dir already holds")
     qml = sub.add_parser("qml", help="smoke-load the editor and load every preview fixture under the QML check")
     qml.add_argument("--build-dir", default="build-dev", help="build directory with DRIFT_QML_PREVIEWS=ON (default: build-dev)")
     memory = sub.add_parser("memory", help="run the Lifecycle suite and the smoke load under ASan/LSan/UBSan")
@@ -1479,7 +1639,8 @@ def main(argv: list[str] | None = None) -> int:
     supp.add_argument("--log", help="test log with LSan 'Suppressions used' tables (ctest's LastTest.log)")
     args = ap.parse_args(argv)
     return {"doctor": cmd_doctor, "quick": cmd_quick, "pr": cmd_pr, "full": cmd_full,
-            "qualify": cmd_qualify, "release": cmd_release, "schemas": cmd_schemas, "qml": cmd_qml,
+            "qualify": cmd_qualify, "release": cmd_release, "schemas": cmd_schemas, "contracts": cmd_contracts,
+            "qml": cmd_qml,
             "memory": cmd_memory, "suppressions": cmd_suppressions}[args.command](args)
 
 
