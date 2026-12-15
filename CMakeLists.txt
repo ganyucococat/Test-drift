@@ -3400,6 +3400,10 @@ endif()
 if(DRIFT_QML_PREVIEWS AND NOT ANDROID AND NOT EMSCRIPTEN)
     file(GLOB_RECURSE DRIFT_QML_PREVIEW_FIXTURES CONFIGURE_DEPENDS
         RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" src/qml/*_Preview.qml)
+    # Fixtures are dev-only and loaded at runtime by the preview checks; AOT-compiling ~500 of
+    # them doubled the CI build (qmlcachegen output is not ccache-able) for no runtime benefit.
+    set_source_files_properties(src/qml/PreviewHost.qml src/qml/PreviewMockData.qml ${DRIFT_QML_PREVIEW_FIXTURES}
+        PROPERTIES QT_QML_SKIP_CACHEGEN TRUE)
     qt_target_qml_sources(drift QML_FILES
         src/qml/PreviewHost.qml
         src/qml/PreviewMockData.qml
