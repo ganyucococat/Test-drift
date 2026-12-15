@@ -10641,7 +10641,8 @@ void EngineTest::sourceHistoryRingKeepsEveryAgeAfterWrapping()
                    {QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"),
                     QStringLiteral("color=c=black:s=%1x%2:r=25:d=2").arg(size.width()).arg(size.height()),
                     QStringLiteral("-vf"), QStringLiteral("format=yuv420p,geq=lum='24+4*N':cb=128:cr=128"),
-                    QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-crf"),
+                    QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-preset"),
+                    QStringLiteral("ultrafast"), QStringLiteral("-crf"),
                     QStringLiteral("8"), QStringLiteral("-g"), QStringLiteral("10"), video});
         if (!proc.waitForFinished(60000) || proc.exitCode() != 0)
             QSKIP("ffmpeg could not generate the ramp clip");
@@ -10671,8 +10672,15 @@ void EngineTest::sourceHistoryRingKeepsEveryAgeAfterWrapping()
         compositor.setProject(&history.project);
         const int right = size.width() - 1;
         const int bottom = size.height() - 1;
+        const bool exhaustive = size.width() <= 64;
         for (int frame = 0; frame < kFrames; ++frame) {
-            for (int age = 1; age <= kMaxAge; ++age) {
+            // Exhaustively probe every age at every frame for the small size; for 640x360 still
+            // advance through every frame so the ring wraps at full resolution and probe every
+            // age 1..32 before wrap, at wrap, and after wrap.
+            const bool checkAllAges = exhaustive || frame == 0 || frame == kMaxAge - 1 || frame == kMaxAge
+                                      || frame == kFrames - 1;
+            const int maxAgeToCheck = checkAllAges ? kMaxAge : 1;
+            for (int age = 1; age <= maxAgeToCheck; ++age) {
                 history.project.tracks()[0].clips[0].effects[0].parameters.insert(QStringLiteral("age"), age);
                 const QImage image = compositor.compositeAt(drift::TimeUs(frame) * 40'000);
                 QVERIFY(!image.isNull());

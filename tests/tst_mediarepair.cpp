@@ -143,7 +143,8 @@ void TestMediaRepair::initTestCase()
                                   QStringLiteral("yuv420p"), QStringLiteral("-c:a"), QStringLiteral("aac")}
                       + extra + QStringList{path(out)});
     };
-    const QStringList x264{QStringLiteral("-c:v"), QStringLiteral("libx264")};
+    const QStringList x264{QStringLiteral("-c:v"), QStringLiteral("libx264"),
+                           QStringLiteral("-preset"), QStringLiteral("ultrafast")};
     QVERIFY(camera(QStringLiteral("640x360"), 25, 8, x264, "healthy.mp4"));
     QVERIFY(camera(QStringLiteral("640x360"), 25, 8,
                    x264 + QStringList{QStringLiteral("-movflags"), QStringLiteral("frag_keyframe+empty_moov")},
@@ -300,6 +301,7 @@ void TestMediaRepair::hevcIsCarvedWithReference()
                                   QStringLiteral("lavfi"), QStringLiteral("-i"),
                                   QStringLiteral("sine=frequency=440:sample_rate=48000"), QStringLiteral("-t"),
                                   QString::number(seconds), QStringLiteral("-c:v"), QStringLiteral("libx265"),
+                                  QStringLiteral("-preset"), QStringLiteral("ultrafast"),
                                   QStringLiteral("-x265-params"), QStringLiteral("log-level=error"),
                                   QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"), QStringLiteral("-c:a"),
                                   QStringLiteral("aac"), path(out)});

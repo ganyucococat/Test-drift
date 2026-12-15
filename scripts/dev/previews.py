@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import qmlrun
@@ -34,7 +35,7 @@ QML_ROOT = ROOT / "src" / "qml"
 POLICY = ROOT / "tests" / "verification.json"
 HOST_FILES = {"PreviewHost", "PreviewMockData"}
 # Load-only previews per drift process. Fixtures that change the shared project run alone.
-LOAD_ONLY_BATCH = 8
+LOAD_ONLY_BATCH = 20
 # Seconds a process gets past its in-app watchdog before it is killed.
 KILL_MARGIN = 30
 
@@ -218,6 +219,8 @@ def main() -> int:
                     help="QT_QPA_PLATFORM=offscreen (default); GPU and Skia content renders blank there")
     ap.add_argument("--batch", type=int,
                     help=f"previews per drift process (default {LOAD_ONLY_BATCH} with --load-only, else 1)")
+    ap.add_argument("-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1),
+                    help="parallel drift preview processes (default min(4, cpu_count))")
     ap.add_argument("--timeout", type=int, default=60,
                     help="watchdog seconds per drift process; it is killed 30 s later")
     ap.add_argument("--build-dir")
@@ -301,29 +304,42 @@ def main() -> int:
     jobs = [(batch, [], None) for batch in batches(names, fixture_paths, size)]
     jobs += [(["DemoPhone"], [f"--phone-tool={t}"], t) for t in phone]
 
+    work = [(theme, batch, extra, tool) for theme in themes for batch, extra, tool in jobs]
+
+    def run_job(task: tuple[str, list[str], list[str], str | None]) -> list[dict]:
+        theme, batch, extra, tool = task
+        shot_dir = out / theme / (f"phone-{tool.replace(':', '-')}" if tool else "")
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        run, records = run_drift(binary, batch, extra, shot_dir, theme, args.offscreen, args.timeout,
+                                 args.load_only)
+        log_name = f"{tool or target_name(batch[0])}.log".replace(":", "-")
+        (out / theme / log_name).write_text(run.output)
+        targets = [target_name(i) for i in batch]
+        errors, batch_problems = evaluate_batch(targets, run, records, shot_dir, args.load_only)
+        batch_results = []
+        for item, name in zip(batch, targets):
+            label = f"DemoPhone:{tool}" if tool else name
+            found = errors[name] + batch_problems
+            shot = next((p for p in (shot_dir / f"{name}.png", shot_dir / f"{name}.failure.png")
+                         if p.is_file()), None)
+            note = ""
+            if name in no_fixture and any("required" in e.lower() for e in found):
+                note = "needs a _Preview.qml fixture"
+            batch_results.append({"label": label, "name": name, "item": item, "theme": theme,
+                                  "status": "fail" if found else "pass", "exit": run.returncode,
+                                  "timedOut": run.timed_out, "note": note, "shot": str(shot) if shot else "",
+                                  "log": str(out / theme / log_name), "errors": found})
+        return batch_results
+
     results = []
-    for theme in themes:
-        for batch, extra, tool in jobs:
-            shot_dir = out / theme / (f"phone-{tool.replace(':', '-')}" if tool else "")
-            shot_dir.mkdir(parents=True, exist_ok=True)
-            run, records = run_drift(binary, batch, extra, shot_dir, theme, args.offscreen, args.timeout,
-                                     args.load_only)
-            log_name = f"{tool or target_name(batch[0])}.log".replace(":", "-")
-            (out / theme / log_name).write_text(run.output)
-            targets = [target_name(i) for i in batch]
-            errors, batch_problems = evaluate_batch(targets, run, records, shot_dir, args.load_only)
-            for item, name in zip(batch, targets):
-                label = f"DemoPhone:{tool}" if tool else name
-                found = errors[name] + batch_problems
-                shot = next((p for p in (shot_dir / f"{name}.png", shot_dir / f"{name}.failure.png")
-                             if p.is_file()), None)
-                note = ""
-                if name in no_fixture and any("required" in e.lower() for e in found):
-                    note = "needs a _Preview.qml fixture"
-                results.append({"label": label, "name": name, "item": item, "theme": theme,
-                                "status": "fail" if found else "pass", "exit": run.returncode,
-                                "timedOut": run.timed_out, "note": note, "shot": str(shot) if shot else "",
-                                "log": str(out / theme / log_name), "errors": found})
+    workers = max(1, min(args.jobs, len(work)))
+    if workers == 1:
+        for task in work:
+            results.extend(run_job(task))
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for batch_results in pool.map(run_job, work):
+                results.extend(batch_results)
 
     write_index(out, results)
     failed = [r for r in results if r["status"] == "fail"]

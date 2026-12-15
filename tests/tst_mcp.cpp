@@ -12,6 +12,7 @@
 #include "app/jobs/render/BakeController.h"
 #include "app/jobs/render/BakeFingerprint.h"
 #include "core/base/CacheRoot.h"
+#include "engine/compositor/GpuCompositor.h"
 #include "engine/encode/bake/BakeFile.h"
 #include <QUuid>
 #include "core/project/Transcript.h"
@@ -116,6 +117,12 @@ class McpTest : public QObject
     Q_OBJECT
 
 private slots:
+    void initTestCase()
+    {
+        // Warm GlRuntime on the GUI thread once so background workers in tests never block waiting
+        // for a queued GUI-thread offscreen surface creation while the test thread joins them.
+        (void)GpuCompositor::isAvailable();
+    }
     void catalogListsToolboxes();
     void sceneToolboxExposesSchemas();
     void sceneOpsRequireAnalysisFirst();
@@ -6581,7 +6588,8 @@ bool writeVideoToneGapTone(const QString &path)
                       QStringLiteral("-filter_complex"),
                       QStringLiteral("[1:a]volume=8[a];[3:a]volume=8[b];[a][2:a][b]concat=n=3:v=0:a=1[out]"),
                       QStringLiteral("-map"), QStringLiteral("0:v"), QStringLiteral("-map"), QStringLiteral("[out]"),
-                      QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
+                      QStringLiteral("-c:v"), QStringLiteral("libx264"), QStringLiteral("-preset"),
+                      QStringLiteral("ultrafast"), QStringLiteral("-pix_fmt"), QStringLiteral("yuv420p"),
                       QStringLiteral("-c:a"), QStringLiteral("aac"), path});
 }
 
