@@ -464,6 +464,13 @@ drift_add_test(NAME Mcp COMMAND tst_mcp)
 drift_copy_effects(tst_mcp)
 drift_copy_transitions(tst_mcp)
 
+# Not a test: writes the generated project schemas, a writer-made project folder and the MCP tool
+# descriptors for `scripts/dev/verify.py contracts`, which validates them with jsonschema. Links
+# drifttestapp for the same reason tst_mcp does.
+qt_add_executable(contractsexport contractsexport.cpp)
+target_include_directories(contractsexport PRIVATE ../src)
+target_link_libraries(contractsexport PRIVATE Qt6::Gui Qt6::Quick Qt6::Network Qt6::Multimedia Qt6::Concurrent drifttestapp driftapp driftcore driftengine driftsurfaces)
+
 # The view headers are sources so moc generates the staticMetaObject the key check reads.
 qt_add_executable(tst_viewjson tst_viewjson.cpp
     ../src/app/qmldata/KeyValueEntry.h ../src/app/editor/MaskView.h ../src/app/editor/sessions/KeyframePointView.h
