@@ -2,6 +2,9 @@
 """Run Drift's tests for a verification profile and reconcile the evidence.
 
   doctor  check the tools, the build directory and the profile's CTest registrations
+  pr, full  quick's machinery for the pr / full profile (--platform native only)
+  qualify   repeat suites serial and parallel in several orders; fail on any difference
+  release   check collected summary.json files against the required platforms
   quick   build the selected suites' test executables, run them and write a report
   schemas validate the shipped data files against the files registry, before any build
   qml     smoke-load the editor, self-test the QML check, then load every preview fixture
@@ -55,12 +58,14 @@ import argparse
 import json
 import os
 import platform
+import random
 import re
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+import types
 import xml.etree.ElementTree as ET
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -177,7 +182,7 @@ def parse_qtest_xml(text: str) -> list[dict]:
 
 def match_unsupported(entries: list[dict], suite: str, result: dict) -> dict | None:
     for e in entries:
-        if e["suite"] == suite and e["case"] in (result["id"], result["function"]) and e.get("reason"):
+        if e.get("suite") == suite and e["case"] in (result["id"], result["function"]) and e.get("reason"):
             return e
     return None
 
@@ -475,6 +480,35 @@ def environment(build: Path, cache: dict, config: str | None, multi: bool, jobs:
 
 # --- commands ----------------------------------------------------------------------------------
 
+# The fixtures and exports need each of these separately: one matching encoder name must not stand in
+# for another. A hardware HEVC encoder counts as "hevc-capable"; the fixtures still need libx265's CLI path.
+CODEC_CAPABILITIES = [
+    ("h264-encoder", "encoders", lambda n: n == "libx264"),
+    ("hevc-encoder", "encoders", lambda n: n == "libx265" or n.startswith("hevc_")),
+    ("aac-encoder", "encoders", lambda n: n in ("aac", "libfdk_aac")),
+    ("h264-decoder", "decoders", lambda n: n == "h264"),
+    ("hevc-decoder", "decoders", lambda n: n == "hevc"),
+    ("aac-decoder", "decoders", lambda n: n == "aac"),
+]
+
+
+def parse_codec_names(text: str) -> set[str]:
+    """Codec names from `ffmpeg -encoders` / `-decoders`: rows of ` <6 flag chars> <name> <description>`."""
+    names = set()
+    for line in text.splitlines():
+        m = re.match(r"^\s([VASDX.][A-Z.]{5})\s+([^\s=]\S*)", line)
+        if m:
+            names.add(m.group(2))
+    return names
+
+
+def codec_capabilities(listings: dict[str, str]) -> dict[str, list[str]]:
+    """{capability: sorted matching codec names} from {"encoders": text, "decoders": text}."""
+    names = {kind: parse_codec_names(text) for kind, text in listings.items()}
+    return {cap: sorted(n for n in names[kind] if match(n))
+            for cap, kind, match in CODEC_CAPABILITIES}
+
+
 def load_policy() -> dict:
     return json.loads(POLICY.read_text())
 
@@ -503,6 +537,26 @@ def cmd_doctor(args) -> int:
     for tool in ("cmake", "ctest"):
         v = run_text([tool, "--version"])
         report(v is not None, tool, v.splitlines()[0] if v else "not on PATH")
+    declared = {e["capability"]: e["reason"] for e in load_policy()["unsupported"].get(platform_key(), [])
+                if e.get("capability") and e.get("reason")}
+    for tool in ("ffmpeg", "ffprobe"):
+        v = run_text([tool, "-version"])
+        report(v is not None, tool, v.splitlines()[0] if v else "not on PATH")
+    listings = {kind: run_text(["ffmpeg", "-hide_banner", f"-{kind}"]) for kind in ("encoders", "decoders")}
+    if all(listings.values()):
+        for cap, found in codec_capabilities(listings).items():
+            if found:
+                report(True, cap, ", ".join(found))
+            elif cap in declared:
+                report(True, cap, f"unsupported on {platform_key()} (declared): {declared[cap]}")
+            else:
+                report(False, cap, "missing from ffmpeg")
+    else:
+        for cap, _, _ in CODEC_CAPABILITIES:
+            if cap in declared:
+                report(True, cap, f"unsupported on {platform_key()} (declared): {declared[cap]}")
+            else:
+                report(False, cap, "cannot list codecs: ffmpeg missing or failed")
     build = Path(args.build_dir)
     cache = read_cache(build)
     report(bool(cache), "build directory configured", str(build))
@@ -551,10 +605,27 @@ def replay(args, suite: str, case: str | None) -> str:
         cmd += ["--case", case]
     if args.config:
         cmd += ["--config", args.config]
+    if getattr(args, "order", "declared") != "declared":
+        cmd += ["--order", args.order, "--seed", str(args.seed)]
+    if getattr(args, "jobs", 1) > 1:
+        cmd += ["-j", str(args.jobs)]
     return shlex.join(cmd)
 
 
-def cmd_quick(args) -> int:
+def order_suites(names: list[str], order: str, seed: int) -> list[str]:
+    """The suites in a reproducible order. Direct QtTest runs start in this order; suites that run
+    through ctest are one `ctest -R` call, whose own ordering is not controlled here."""
+    if order == "reverse":
+        return names[::-1]
+    if order == "shuffle":
+        shuffled = list(names)
+        random.Random(seed).shuffle(shuffled)
+        return shuffled
+    return list(names)
+
+
+def run_quick(args) -> tuple[int, dict | None]:
+    """One quick run: (exit code, summary.json's content), or (code, None) before anything ran."""
     policy = load_policy()
     build = Path(args.build_dir).resolve()
     plat = platform_key()
@@ -581,10 +652,15 @@ def cmd_quick(args) -> int:
             raise SelectionError("--case needs exactly one --suite")
         if args.jobs < 1:
             raise SelectionError(f"--jobs must be at least 1, not {args.jobs}")
+        if args.order == "shuffle" and args.seed is None:
+            args.seed = random.SystemRandom().randrange(2**31)
+        elif args.seed is None:
+            args.seed = 0
+        names = order_suites(names, args.order, args.seed)
         exe_targets, no_target = suite_targets(targets, names)
     except SelectionError as e:
         print(f"error: {e}", file=sys.stderr)
-        return INCOMPLETE
+        return INCOMPLETE, None
 
     mandatory = {}
     for e in policy["mandatoryEntryPoints"]:
@@ -599,12 +675,12 @@ def cmd_quick(args) -> int:
             built = "built" if info["command"] else "NOT BUILT"
             extra = f"  entry points: {', '.join(mandatory[n])}" if n in mandatory else ""
             print(f"{n:24} {runner:6} {built}{extra}")
-        return OK
+        return OK, None
 
     if not args.no_build and exe_targets:
         if build_targets(build, config, exe_targets) != 0:
             print("error: build failed", file=sys.stderr)
-            return INCOMPLETE
+            return INCOMPLETE, None
         inventory = load_inventory(build, config)
 
     run_id = time.strftime("%Y%m%dT%H%M%S") + f"-{os.getpid()}"
@@ -631,7 +707,7 @@ def cmd_quick(args) -> int:
             function = args.case.partition(":")[0]
             if function not in functions:
                 print(f"error: {n} has no test function {function}\nvalid functions: {', '.join(functions)}", file=sys.stderr)
-                return INCOMPLETE
+                return INCOMPLETE, None
         qtest_names.append(n)
 
     def run_one(n: str):
@@ -662,6 +738,7 @@ def cmd_quick(args) -> int:
     for p in problems:
         p["replay"] = replay(args, p["suite"], p["case"]) if p["suite"] else replay(args, ctest_names[0], None)
     exit_code = exit_code_for(problems)
+    env = environment(build, cache, config, multi, args.jobs)
     summary = {
         "schemaVersion": 1,
         "runId": run_id,
@@ -670,6 +747,11 @@ def cmd_quick(args) -> int:
         "config": config,
         "selection": names,
         "case": args.case,
+        "order": args.order,
+        "seed": args.seed,
+        "jobs": args.jobs,
+        "commit": env.get("commit"),
+        "dirty": env.get("dirty"),
         "status": {OK: "passed", FAILED: "failed", INCOMPLETE: "incomplete"}[exit_code],
         "exitCode": exit_code,
         "problems": problems,
@@ -683,13 +765,136 @@ def cmd_quick(args) -> int:
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     (out_dir / "timings.json").write_text(json.dumps(timings, indent=2) + "\n")
-    (out_dir / "environment.json").write_text(json.dumps(environment(build, cache, config, multi, args.jobs), indent=2) + "\n")
+    (out_dir / "environment.json").write_text(json.dumps(env, indent=2) + "\n")
 
     for p in problems:
         print(f"{p['severity'].upper():10} {p['kind']:26} {p['suite'] or ''}{'::' + p['case'] if p['case'] else ''}: {p['detail']}")
         print(f"{'':10} replay: {p['replay']}")
-    print(f"{summary['status']}: {len(names)} suite(s); report in {out_dir}")
-    return exit_code
+    print(f"{summary['status']}: {len(names)} suite(s); order {args.order} (seed {args.seed}); report in {out_dir}")
+    return exit_code, summary
+
+
+def cmd_quick(args) -> int:
+    return run_quick(args)[0]
+
+
+def run_profile(args, profile: str) -> int:
+    if args.platform != "native":
+        print(f"error: --platform {args.platform} is not implemented here; only the native lane runs "
+              "from this script (other platforms are CI lanes)", file=sys.stderr)
+        return INCOMPLETE
+    for attr, default in (("profile", profile), ("suite", None), ("case", None), ("changed", None)):
+        setattr(args, attr, default)
+    return cmd_quick(args)
+
+
+def cmd_pr(args) -> int:
+    return run_profile(args, "pr")
+
+
+def cmd_full(args) -> int:
+    return run_profile(args, "full")
+
+
+def run_signature(summary: dict) -> dict:
+    """What must be identical between qualification runs: outcomes and case IDs, not timings."""
+    return {
+        "status": summary["status"],
+        "cases": {f"{s['name']}::{r['id']}": r["outcome"] for s in summary["suites"] for r in s["results"]},
+        "suites": {s["name"]: s.get("status") or s["exitCode"] for s in summary["suites"]},
+        "problems": sorted(f"{p['kind']} {p['suite']}::{p['case']}" for p in summary["problems"]),
+    }
+
+
+def diff_signatures(base: dict, other: dict) -> list[str]:
+    diffs = []
+    if base["status"] != other["status"]:
+        diffs.append(f"status {base['status']} -> {other['status']}")
+    for key in ("cases", "suites"):
+        for k in sorted(base[key].keys() | other[key].keys()):
+            if base[key].get(k) != other[key].get(k):
+                diffs.append(f"{key[:-1]} {k}: {base[key].get(k, 'absent')} -> {other[key].get(k, 'absent')}")
+    for p in sorted(set(base["problems"]) ^ set(other["problems"])):
+        diffs.append(f"problem {p}: {'only in first run' if p in base['problems'] else 'only in this run'}")
+    return diffs
+
+
+def cmd_qualify(args) -> int:
+    if args.repeat < 1 or args.jobs < 2:
+        print("error: --repeat must be at least 1 and -j at least 2 (the parallel leg)", file=sys.stderr)
+        return INCOMPLETE
+    orders = args.order or ["declared", "shuffle"]
+    runs = [(r, j, o) for r in range(1, args.repeat + 1) for j in (1, args.jobs) for o in orders]
+    base_sig = None
+    worst = OK
+    differences = []
+    for i, (rep, jobs, order) in enumerate(runs):
+        label = f"repeat {rep} jobs {jobs} order {order}"
+        print(f"=== {label}", flush=True)
+        run_args = types.SimpleNamespace(**vars(args))
+        run_args.jobs, run_args.order, run_args.seed = jobs, order, args.seed
+        run_args.case, run_args.changed, run_args.list = None, None, False
+        run_args.no_build = args.no_build or i > 0
+        code, summary = run_quick(run_args)
+        if summary is None:
+            return code
+        worst = max(worst, code)
+        sig = run_signature(summary)
+        if base_sig is None:
+            base_sig = sig
+            continue
+        for d in diff_signatures(base_sig, sig):
+            differences.append(f"{label}: {d}")
+    for d in differences:
+        print(f"DIFFERENCE {d}")
+    print(f"qualify: {len(runs)} run(s), {len(differences)} difference(s) from the first run")
+    return FAILED if differences else worst
+
+
+def required_platforms(policy: dict) -> list[str]:
+    return policy.get("release", {}).get("requiredReports", [{"platform": "linux", "profile": "pr"}])
+
+
+def release_problems(reports: list[dict], required: list[dict]) -> tuple[list[str], list[str]]:
+    """(incomplete-evidence reasons, failure reasons) of the collected summary.json files."""
+    incomplete, failures = [], []
+    by_key = {(r.get("platform"), r.get("profile")): r for r in reports}
+    for req in required:
+        if (req["platform"], req["profile"]) not in by_key:
+            incomplete.append(f"missing report: {req['platform']}/{req['profile']}")
+    wanted = [by_key[(q["platform"], q["profile"])] for q in required if (q["platform"], q["profile"]) in by_key]
+    for r in wanted:
+        tag = f"{r['platform']}/{r['profile']}"
+        if r.get("dirty"):
+            incomplete.append(f"{tag}: report is from a dirty tree")
+        if r.get("status") == "failed":
+            failures.append(f"{tag}: status failed")
+        elif r.get("status") != "passed":
+            incomplete.append(f"{tag}: status {r.get('status')}")
+    if len({r.get("commit") for r in wanted}) > 1:
+        incomplete.append("commits differ: " + ", ".join(sorted(f"{r['platform']}/{r['profile']}={r.get('commit')}" for r in wanted)))
+    return incomplete, failures
+
+
+def cmd_release(args) -> int:
+    reports = []
+    for path in sorted(Path(args.reports).rglob("summary.json")):
+        try:
+            doc = json.loads(path.read_text())
+        except json.JSONDecodeError as e:
+            print(f"error: {path} does not parse: {e}", file=sys.stderr)
+            return INCOMPLETE
+        if isinstance(doc, dict) and "profile" in doc and "platform" in doc:
+            reports.append(doc)
+    incomplete, failures = release_problems(reports, required_platforms(load_policy()))
+    for m in incomplete + failures:
+        print(f"{'FAILURE' if m in failures else 'INCOMPLETE':10} {m}")
+    if failures:
+        return FAILED
+    if incomplete:
+        return INCOMPLETE
+    print(f"release: {len(reports)} report(s) satisfy the required platforms")
+    return OK
 
 
 # --- QML runtime --------------------------------------------------------------------------------
@@ -1228,10 +1433,40 @@ def main(argv: list[str] | None = None) -> int:
     quick.add_argument("--case", help="run only this test function (or function:datatag row) of the one --suite")
     quick.add_argument("--changed", metavar="REF", help="select the suites whose test source changed since REF, "
                        "or the whole profile for any other change (not for the pr profile)")
-    quick.add_argument("--no-build", action="store_true", help="run what is already built")
     quick.add_argument("--list", action="store_true", help="list the build targets and selected suites, then exit")
-    quick.add_argument("-j", "--jobs", type=int, default=1, metavar="N",
+
+    def run_options(p):
+        p.add_argument("-j", "--jobs", type=int, default=1, metavar="N",
                        help="run up to N suites at once, honouring their CTest RESOURCE_LOCK and PROCESSORS (default: 1)")
+        p.add_argument("--no-build", action="store_true", help="run what is already built")
+
+    run_options(quick)
+    quick.add_argument("--order", choices=["declared", "reverse", "shuffle"], default="declared",
+                       help="order of the selected suites (default: declared); recorded in summary.json")
+    quick.add_argument("--seed", type=int, help="seed of --order shuffle (default: random, recorded in summary.json)")
+    for name, helptext in (("pr", "the pr profile's suites (release evidence) on one platform"),
+                           ("full", "every registered suite on one platform")):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument("--platform", default="native", help="only 'native' runs here; other lanes are CI jobs")
+        p.add_argument("--build-dir", default="build-dev", help="configured CMake build directory (default: build-dev)")
+        p.add_argument("--config", help="configuration to test on a multi-config generator")
+        p.add_argument("--list", action="store_true", help="list the build targets and selected suites, then exit")
+        p.add_argument("--order", choices=["declared", "reverse", "shuffle"], default="declared")
+        p.add_argument("--seed", type=int)
+        run_options(p)
+    qual = sub.add_parser("qualify", help="repeat suites serial and parallel in several orders and fail on any difference")
+    qual.add_argument("--build-dir", default="build-dev", help="configured CMake build directory (default: build-dev)")
+    qual.add_argument("--profile", default="quick", help="profile in tests/verification.json (default: quick)")
+    qual.add_argument("--config", help="configuration to test on a multi-config generator")
+    qual.add_argument("--suite", action="append", help="suite instead of the profile's (repeatable)")
+    qual.add_argument("--repeat", type=int, default=3, metavar="N", help="repetitions of the whole matrix (default: 3)")
+    qual.add_argument("-j", "--jobs", type=int, default=2, metavar="N", help="workers of the parallel leg (default: 2)")
+    qual.add_argument("--order", action="append", choices=["declared", "reverse", "shuffle"],
+                      help="orders to cover (repeatable; default: declared and shuffle)")
+    qual.add_argument("--seed", type=int, default=1, help="seed of the shuffle order (default: 1)")
+    qual.add_argument("--no-build", action="store_true", help="run what is already built")
+    release = sub.add_parser("release", help="check the collected summary.json files of every required platform")
+    release.add_argument("--reports", required=True, help="directory holding the collected reports (searched recursively)")
     schemas = sub.add_parser("schemas", help="validate the shipped data files before any build")
     schemas.add_argument("--verbose", action="store_true", help="list every warning, not only the counts")
     qml = sub.add_parser("qml", help="smoke-load the editor and load every preview fixture under the QML check")
@@ -1243,7 +1478,8 @@ def main(argv: list[str] | None = None) -> int:
     supp = sub.add_parser("suppressions", help="check the sanitizer suppression counts; --log totals LSan's use of them")
     supp.add_argument("--log", help="test log with LSan 'Suppressions used' tables (ctest's LastTest.log)")
     args = ap.parse_args(argv)
-    return {"doctor": cmd_doctor, "quick": cmd_quick, "schemas": cmd_schemas, "qml": cmd_qml,
+    return {"doctor": cmd_doctor, "quick": cmd_quick, "pr": cmd_pr, "full": cmd_full,
+            "qualify": cmd_qualify, "release": cmd_release, "schemas": cmd_schemas, "qml": cmd_qml,
             "memory": cmd_memory, "suppressions": cmd_suppressions}[args.command](args)
 
 

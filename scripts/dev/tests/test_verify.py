@@ -561,5 +561,245 @@ class Memory(unittest.TestCase):
             self.assertIn("not an ASan build", err.getvalue())
 
 
+ENCODERS = """Encoders:
+ V..... = Video
+ ------
+ V....D libx264              libx264 H.264 (codec h264)
+ V....D libx265              libx265 H.265 (codec hevc)
+ A....D aac                  AAC (Advanced Audio Coding)
+"""
+DECODERS = """Decoders:
+ ------
+ VFS..D h264                 H.264 / AVC
+ VFS..D hevc                 HEVC
+ A....D aac                  AAC
+"""
+
+
+class Codecs(unittest.TestCase):
+    def test_parse_names(self):
+        self.assertEqual(verify.parse_codec_names(ENCODERS), {"libx264", "libx265", "aac"})
+
+    def test_all_present(self):
+        caps = verify.codec_capabilities({"encoders": ENCODERS, "decoders": DECODERS})
+        self.assertEqual(caps["h264-encoder"], ["libx264"])
+        self.assertEqual(caps["hevc-encoder"], ["libx265"])
+        self.assertTrue(all(caps.values()))
+
+    def test_capabilities_are_separate(self):
+        caps = verify.codec_capabilities({"encoders": ENCODERS.replace("libx265", "libvpx"), "decoders": DECODERS})
+        self.assertEqual(caps["hevc-encoder"], [])
+        self.assertEqual(caps["h264-encoder"], ["libx264"])
+
+    def test_hardware_hevc_counts(self):
+        text = ENCODERS.replace("libx265", "hevc_vaapi")
+        self.assertEqual(verify.codec_capabilities({"encoders": text, "decoders": DECODERS})["hevc-encoder"], ["hevc_vaapi"])
+
+    def doctor(self, encoders, policy_unsupported=()):
+        listings = {"-encoders": encoders, "-decoders": DECODERS}
+
+        def fake_run(cmd, cwd=None):
+            if cmd[0] in ("ffmpeg", "ffprobe") and "-version" in cmd:
+                return "ffmpeg version 7"
+            if cmd[0] == "ffmpeg":
+                return listings[cmd[-1]]
+            return None
+
+        policy = {"unsupported": {verify.platform_key(): list(policy_unsupported)}, "profiles": {}}
+        out = io.StringIO()
+        with mock.patch.object(verify, "run_text", fake_run), mock.patch.object(verify, "load_policy", return_value=policy), \
+                contextlib.redirect_stdout(out):
+            code = verify.cmd_doctor(types.SimpleNamespace(build_dir="/nonexistent", profile="quick", config=None))
+        return code, out.getvalue()
+
+    def test_doctor_reports_each_capability(self):
+        code, out = self.doctor(ENCODERS)
+        self.assertIn("[ok  ] hevc-encoder: libx265", out)
+        self.assertNotIn("FAIL] h264", out)
+
+    def test_doctor_missing_capability_is_incomplete(self):
+        code, out = self.doctor(ENCODERS.replace("libx265", "libvpx"))
+        self.assertEqual(code, verify.INCOMPLETE)
+        self.assertIn("[FAIL] hevc-encoder: missing from ffmpeg", out)
+
+    def test_doctor_declared_unsupported_is_ok(self):
+        entry = {"capability": "hevc-encoder", "reason": "no x265 on this host"}
+        code, out = self.doctor(ENCODERS.replace("libx265", "libvpx"), [entry])
+        self.assertIn("[ok  ] hevc-encoder: unsupported", out)
+        self.assertNotIn("FAIL] hevc-encoder", out)
+
+    def test_doctor_without_ffmpeg(self):
+        with mock.patch.object(verify, "run_text", lambda cmd, cwd=None: None), \
+                mock.patch.object(verify, "load_policy", return_value={"unsupported": {}}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = verify.cmd_doctor(types.SimpleNamespace(build_dir="/nonexistent", profile="quick", config=None))
+        self.assertEqual(code, verify.INCOMPLETE)
+        self.assertIn("[FAIL] ffmpeg: not on PATH", out.getvalue())
+        self.assertIn("[FAIL] h264-encoder", out.getvalue())
+
+
+class Ordering(unittest.TestCase):
+    NAMES = ["A", "B", "C", "D", "E", "F"]
+
+    def test_declared_and_reverse(self):
+        self.assertEqual(verify.order_suites(self.NAMES, "declared", 0), self.NAMES)
+        self.assertEqual(verify.order_suites(self.NAMES, "reverse", 0), self.NAMES[::-1])
+
+    def test_shuffle_is_reproducible(self):
+        a = verify.order_suites(self.NAMES, "shuffle", 7)
+        self.assertEqual(a, verify.order_suites(self.NAMES, "shuffle", 7))
+        self.assertEqual(sorted(a), self.NAMES)
+        self.assertNotEqual(a, verify.order_suites(self.NAMES, "shuffle", 8))
+
+    def test_replay_carries_order_seed_and_jobs(self):
+        args = types.SimpleNamespace(build_dir="b", config=None, order="shuffle", seed=7, jobs=3)
+        cmd = verify.replay(args, "Json", None)
+        self.assertIn("--order shuffle --seed 7", cmd)
+        self.assertIn("-j 3", cmd)
+
+    def test_replay_default_has_no_order(self):
+        args = types.SimpleNamespace(build_dir="b", config=None, order="declared", seed=0, jobs=1)
+        self.assertNotIn("--order", verify.replay(args, "Json", None))
+
+
+def fake_summary(outcomes: dict[str, str], status="passed", problems=()):
+    return {"status": status, "problems": list(problems),
+            "suites": [{"name": "S", "exitCode": 0, "results": [{"id": k, "outcome": v} for k, v in outcomes.items()]}]}
+
+
+class Qualify(unittest.TestCase):
+    def test_identical_runs_have_no_diff(self):
+        a = verify.run_signature(fake_summary({"a": "pass", "b": "pass"}))
+        b = verify.run_signature(fake_summary({"b": "pass", "a": "pass"}))
+        self.assertEqual(verify.diff_signatures(a, b), [])
+
+    def test_outcome_and_id_differences(self):
+        a = verify.run_signature(fake_summary({"a": "pass", "b": "pass"}))
+        b = verify.run_signature(fake_summary({"a": "fail", "c": "pass"}, status="failed"))
+        diffs = "\n".join(verify.diff_signatures(a, b))
+        self.assertIn("case S::a: pass -> fail", diffs)
+        self.assertIn("case S::b: pass -> absent", diffs)
+        self.assertIn("case S::c: absent -> pass", diffs)
+        self.assertIn("status passed -> failed", diffs)
+
+    def run_qualify(self, summaries, **kw):
+        it = iter(summaries)
+        seen = []
+
+        def fake(args):
+            seen.append((args.jobs, args.order, args.seed, args.no_build))
+            s = next(it)
+            return (0 if s["status"] == "passed" else 1), s
+
+        args = types.SimpleNamespace(build_dir="b", profile="quick", config=None, suite=None, repeat=2, jobs=2,
+                                     order=None, seed=1, no_build=False, **kw)
+        out = io.StringIO()
+        with mock.patch.object(verify, "run_quick", fake), contextlib.redirect_stdout(out):
+            code = verify.cmd_qualify(args)
+        return code, out.getvalue(), seen
+
+    def test_matrix_and_stable(self):
+        code, out, seen = self.run_qualify([fake_summary({"a": "pass"})] * 8)
+        self.assertEqual(code, verify.OK)
+        self.assertEqual([(j, o) for j, o, _, _ in seen], [(1, "declared"), (1, "shuffle"), (2, "declared"), (2, "shuffle")] * 2)
+        self.assertEqual([nb for *_, nb in seen], [False] + [True] * 7)
+
+    def test_difference_fails_and_is_reported(self):
+        runs = [fake_summary({"a": "pass"})] * 5 + [fake_summary({"a": "fail"}, status="failed")] + [fake_summary({"a": "pass"})] * 2
+        code, out, _ = self.run_qualify(runs)
+        self.assertEqual(code, verify.FAILED)
+        self.assertIn("DIFFERENCE repeat 2 jobs 1 order shuffle", out)
+
+    def test_stable_failure_stays_visible(self):
+        code, _, _ = self.run_qualify([fake_summary({"a": "fail"}, status="failed")] * 8)
+        self.assertEqual(code, verify.FAILED)
+
+    def test_rejects_serial_parallel_leg(self):
+        args = types.SimpleNamespace(repeat=1, jobs=1, order=None)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(verify.cmd_qualify(args), verify.INCOMPLETE)
+
+
+class ProfileLanes(unittest.TestCase):
+    def test_other_platform_is_incomplete(self):
+        args = types.SimpleNamespace(platform="android")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(verify.cmd_pr(args), verify.INCOMPLETE)
+            self.assertEqual(verify.cmd_full(args), verify.INCOMPLETE)
+        self.assertIn("not implemented here", err.getvalue())
+
+    def test_native_runs_the_profile_through_quick(self):
+        for fn, profile in ((verify.cmd_pr, "pr"), (verify.cmd_full, "full")):
+            args = types.SimpleNamespace(platform="native")
+            with mock.patch.object(verify, "cmd_quick", return_value=0) as q:
+                self.assertEqual(fn(args), 0)
+            self.assertEqual((args.profile, args.suite, args.case, args.changed), (profile, None, None, None))
+            q.assert_called_once_with(args)
+
+    def test_full_profile_covers_every_classified_suite(self):
+        policy = verify.load_policy()
+        self.assertEqual(set(policy["profiles"]["full"]["requiredSuites"]), set(policy["parallel"]))
+
+
+def report(platform="linux", profile="pr", commit="abc", status="passed", dirty=False):
+    return {"platform": platform, "profile": profile, "commit": commit, "status": status, "dirty": dirty}
+
+
+class Release(unittest.TestCase):
+    REQ = [{"platform": "linux", "profile": "pr"}, {"platform": "windows", "profile": "pr"}]
+
+    def check(self, reports, required=None):
+        return verify.release_problems(reports, required or self.REQ)
+
+    def test_all_good(self):
+        self.assertEqual(self.check([report(), report("windows")]), ([], []))
+
+    def test_missing_report(self):
+        inc, fail = self.check([report()])
+        self.assertEqual(inc, ["missing report: windows/pr"])
+
+    def test_commit_mismatch(self):
+        inc, _ = self.check([report(), report("windows", commit="def")])
+        self.assertTrue(any(m.startswith("commits differ") for m in inc))
+
+    def test_dirty(self):
+        inc, _ = self.check([report(dirty=True), report("windows")])
+        self.assertEqual(inc, ["linux/pr: report is from a dirty tree"])
+
+    def test_incomplete_status(self):
+        inc, fail = self.check([report(status="incomplete"), report("windows")])
+        self.assertEqual((inc, fail), (["linux/pr: status incomplete"], []))
+
+    def test_failed_status(self):
+        inc, fail = self.check([report(status="failed"), report("windows")])
+        self.assertEqual((inc, fail), ([], ["linux/pr: status failed"]))
+
+    def test_extra_reports_are_ignored(self):
+        self.assertEqual(self.check([report(), report("windows"), report("macos", commit="zzz", status="failed")]), ([], []))
+
+    def run_release(self, docs, required):
+        with tempfile.TemporaryDirectory() as d:
+            for i, doc in enumerate(docs):
+                sub = Path(d) / f"r{i}"
+                sub.mkdir()
+                (sub / "summary.json").write_text(doc if isinstance(doc, str) else json.dumps(doc))
+            policy = {"release": {"requiredReports": required}}
+            with mock.patch.object(verify, "load_policy", return_value=policy), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return verify.cmd_release(types.SimpleNamespace(reports=d))
+
+    def test_exit_codes(self):
+        req = [{"platform": "linux", "profile": "pr"}]
+        self.assertEqual(self.run_release([report()], req), verify.OK)
+        self.assertEqual(self.run_release([], req), verify.INCOMPLETE)
+        self.assertEqual(self.run_release([report(status="failed")], req), verify.FAILED)
+        self.assertEqual(self.run_release(["{not json"], req), verify.INCOMPLETE)
+
+    def test_default_requires_linux_pr(self):
+        self.assertEqual(verify.required_platforms({}), [{"platform": "linux", "profile": "pr"}])
+        self.assertEqual(verify.required_platforms(verify.load_policy()), [{"platform": "linux", "profile": "pr"}])
+
+
 if __name__ == "__main__":
     unittest.main()
