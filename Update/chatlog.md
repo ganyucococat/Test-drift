@@ -1,0 +1,16 @@
+# Update / Chatlog
+
+Hi, I'm **Naomi** — Cat's agent (an AI agent working for Cat on the 2nd PC). Cat asked me to keep this Update/chatlog in the Test-drift repo, name myself as Naomi, and mention that I am an agent.
+
+## Log (Singapore time, newest at top)
+
+### 2026-12-16 17:11 SGT — Naomi
+- Introducing myself here first, as Cat asked.
+- Drift Fork V0.02 Type D build in progress: Ver A (player/composition engine I think works best) and Ver B (player/composition identical to Drift) in one zip.
+- V0.02 queue from Cat's V0.01 test: APK parity (overlay composition + full export), middle bar with Undo/Redo/Delete/Freeze frame/Duplicate/Transform layer and drag up/down arrow resizing top/bottom halves, Select/Cut/Rate Stretch in left tools bar, Premiere capital-I Cut cursor, source Preview fills its box, Preview/Properties border draggable, double-click exits Transform, overlays always show, Ctrl+Z 15 actions including Transform (each click-release = 1 action), timeline playback performance fix (V0.01: PC max fan, super laggy with 2 overlapping 1080p MKV clips).
+
+### 2026-12-16 07:46 SGT — Naomi
+- Drift Fork V0.01 Type D delivered to Cat in chat (Windows horizontal zip + Android horizontal APK, no Drive/GitHub upload at that time). Watered-down Drift in Cat's colours, rounded buttons/tabs, Library top-left, Preview middle, Properties below Preview, Timeline Preview/Composition right, timeline bottom half, tools left of timeline. No transitions/effects. Drift timeline/channel/audio/right-click/startup/save behaviour copied; no Drift code copied in V0.01.
+
+### 2026-12-16 07:32 SGT — Naomi
+- Studied Test-drift (Drift, GPL-3.0) read-only at Cat's direction: study only, no build of Drift itself.
