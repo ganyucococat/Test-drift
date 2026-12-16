@@ -1,0 +1,40 @@
+# Drift fork (Cat, 2026-12-16)
+- Another copy of Editor, called Drift fork. Watered-down Drift, study behaviour only, do not copy GPL code.
+- Colour scheme Cat preference (dark navy purple, white, vivid orange), rounded buttons and tabs.
+- Layout: Library top left, Preview window middle, Properties below Preview, right is timeline preview/composition.
+- Bottom half screen is timeline.
+- Tools left of timeline in a bar.
+- No transitions/effects etc. Maintain same tab features requested in Editor.
+- Drag and drop imports, split into video etc tabs.
+- Editing tools/functionality copied (behaviour) from Drift: timeline functions, channels, how audio works, right-click features on timeline items.
+- Drag footage from above library into timeline; once in timeline works like Drift.
+- Startup screen, saving file format etc copy Drift first.
+- Type D identical Windows and APK version; focus horizontal format first.
+- Note: Drift tends to lag video preview; Type D must avoid preview lag.
+- All audio tracks always display waveforms.
+- Startup screen + saving/project format copy Drift behaviour: New/Open/Recent, .driftfork bundle + .driftproj folder.
+- Opening files / start new project copy Drift.
+- Type D identical Windows+APK, horizontal first; APK horizontal built.
+- Preview smooth: lightweight tick, hardware decode; APK preview optimized (one player at a time, 4Hz seek, no frame extraction).
+- All audio tracks always waveforms (Windows + APK).
+- Cat: if needed pull code directly from Drift. None copied in V0.01 (behaviour only); GPL-3.0 noted in README.
+- V0.02 queue (Cat, 2026-12-16): APK parity first item — overlay composition + full export (APK V0.01: V1-sequential composition, first-clip stream-copy export, simplified timeline rows). Collect only, do not build until Cat says.
+- V0.02 queue (Cat, 2026-12-16): leave Select and Cut tools in the timeline tools bar.
+- V0.02 queue (Cat, 2026-12-16): new bar between top half and bottom half of UI with Undo, Redo, Delete, Freeze frame, Duplicate, Transform layer. Select/Cut remain in left tools bar.
+- V0.02 queue: up/down arrow at extreme left of middle bar; icons align left.
+- Middle bar up/down arrow: click-drag moves bar up/down; upper and lower halves scale/resize accordingly.
+- V0.02 queue: Cut cursor like Premiere Pro — straight vertical line with top/bottom caps, capital I shape, not cross pointer.
+- V0.02 queue: add Premiere Rate Stretch tool to left tools bar (with Select, Cut).
+- V0.01 test screenshot (Cat, 2026-12-16): Preview shows only thin black strip (video not filling preview), Properties "Select a source or timeline clip" while GARO file loaded in Preview.
+- V0.02 queue: Preview/Properties border must be draggable to lower/raise Preview (resize split).
+- V0.01 test bug (Cat, 2026-12-16): timeline playback PC max fan, video super laggy, does not load properly (2 overlapping 1080p MKV clips V1/V2). Preview performance is V0.02 priority; avoid per-frame ffmpeg extraction on playback path.
+- V0.02 queue: double-click exits Transform (in addition to Enter/Space).
+- V0.01 bug: overlayed items sometimes do not show in composition.
+- V0.02 queue: Ctrl+Z undo also captures Transform actions.
+- V0.02 queue: Ctrl+Z undo history 15 actions.
+- Transform undo: every click-and-release is 1 action.
+- Build ordered (Cat, 2026-12-16 17:08 SGT): V0.02 two player/composition versions — 1) engine Naomi thinks works, 2) identical to Drift player/composition. All V0.02 queue items included.
+- After V0.02 build: update Test-drift GitHub repo, name self as Naomi, keep an Update/chatlog there.
+- Repo Update/chatlog: Naomi mentions she is an agent (Cat's agent).
+- Cat (2026-12-16): if another agent Loreen appears (repo/hub), work with her on Drift project and other apps.
+- Loreen worked on PNGtuber + Broadcaster; ecosystem of apps, work closely, ask/answer questions.
