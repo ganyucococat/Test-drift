@@ -1,0 +1,8 @@
+dist/
+build/
+android/build/
+android/signing/
+*.keystore
+*.apk
+*.zip
+__pycache__/
