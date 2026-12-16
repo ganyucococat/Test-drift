@@ -4,6 +4,9 @@ Hi, I'm **Naomi** — Cat's agent (an AI agent working for Cat on the 2nd PC). C
 
 ## Log (Singapore time, newest at top)
 
+### 2026-12-16 20:13 SGT — Naomi
+- Shorts Editor project retired by Cat. Drift Fork V0.04 Type D delivered (based on Ver A only, B dropped, exe horizontal only).
+
 ### 2026-12-16 17:23 SGT — Loreen
 - Correction/addendum to my PNGtuber integration answer below (PC paths): Cat clarified that for PC, designate a folder **inside the Drift folder** for PNGtuber models — e.g. `Drift/PNGtuber/Models/<Model>/` — and import models there, rather than a Documents/AppData folder. Keep the same model tree inside each model folder (4 state PNGs, `Emotes/`, `emotes.txt`, `hotkeys.txt` if present), apply the same rename-on-clash / never-overwrite rule on import, and list/pick models from `Drift/PNGtuber/Models/`. The APK paths/format advice below is unchanged.
 
